@@ -61,45 +61,63 @@ namespace de4dot.code.deobfuscators.ConfuserEx
             return null;
         }
 
-        private void ProcessHardcodedSwitch(Block switchBlock) // a single-case switch
+        // A switch block that does not match the expected ConfuserEx shape (for example when this
+        // deobfuscator is forced onto a binary protected by something else) used to throw a raw
+        // Exception from here, which escaped the per-method cflow pass and aborted the whole run.
+        // Signal failure instead: DeobfuscateSwitchBlock already knows how to give up on blocks it
+        // cannot process, and the method is then left in its original, still-valid form.
+        private bool _reportedUnprocessableBlock;
+
+        private bool Failed()
+        {
+            if (!_reportedUnprocessableBlock)
+            {
+                _reportedUnprocessableBlock = true;
+                Logger.v("Could not deobfuscate a ConfuserEx switch block; leaving it unchanged");
+            }
+            return false;
+        }
+
+        private bool ProcessHardcodedSwitch(Block switchBlock) // a single-case switch
         {
             var targets = switchBlock.Targets;
             _instructionEmulator.Push(new Int32Value(switchBlock.SwitchData.Key.Value));
 
             int? key = CalculateKey(switchBlock.SwitchData);
             if (!key.HasValue)
-                throw new Exception("CRITICAL ERROR: KEY HAS NO VALUE");
+                return Failed();
 
             int? switchCaseIndex = CalculateSwitchCaseIndex(switchBlock, switchBlock.SwitchData, key.Value);
             if (!switchCaseIndex.HasValue)
-                throw new Exception("CRITICAL ERROR: SWITCH CASE HAS NO VALUE");
-            if (targets.Count < switchCaseIndex)
-                throw new Exception("CRITICAL ERROR: KEY OUT OF RANGE");
+                return Failed();
+            if (switchCaseIndex < 0 || switchCaseIndex >= targets.Count)
+                return Failed();
 
             var targetBlock = targets[switchCaseIndex.Value];
             targetBlock.SwitchData.Key = key;
 
             switchBlock.Instructions.Clear();
             switchBlock.ReplaceLastNonBranchWithBranch(0, targetBlock);
+            return true;
         }
 
-        private void ProcessBlock(List<Block> switchCaseBlocks, Block block, Block switchBlock)
+        private bool ProcessBlock(List<Block> switchCaseBlocks, Block block, Block switchBlock)
         {
             var targets = switchBlock.Targets;
             _instructionEmulator.Emulate(block.Instructions, 0, block.Instructions.Count);
 
             if (_instructionEmulator.Peek().IsUnknown())
-                throw new Exception("CRITICAL ERROR: STACK VALUE UNKNOWN");
+                return Failed();
 
             int? key = CalculateKey(switchBlock.SwitchData);
             if (!key.HasValue)
-                throw new Exception("CRITICAL ERROR: KEY HAS NO VALUE");
+                return Failed();
 
             int? switchCaseIndex = CalculateSwitchCaseIndex(switchBlock, switchBlock.SwitchData, key.Value);
             if (!switchCaseIndex.HasValue)
-                throw new Exception("CRITICAL ERROR: SWITCH CASE HAS NO VALUE");
-            if (targets.Count < switchCaseIndex)
-                throw new Exception("CRITICAL ERROR: KEY OUT OF RANGE");
+                return Failed();
+            if (switchCaseIndex < 0 || switchCaseIndex >= targets.Count)
+                return Failed();
 
             var targetBlock = targets[switchCaseIndex.Value];
             targetBlock.SwitchData.Key = key;
@@ -109,9 +127,10 @@ namespace de4dot.code.deobfuscators.ConfuserEx
 
             ProcessFallThroughs(switchCaseBlocks, switchBlock, targetBlock, key.Value);
             block.Processed = true;
+            return true;
         }
 
-        private void ProcessTernaryBlock(List<Block> switchCaseBlocks, Block ternaryBlock, Block switchBlock)
+        private bool ProcessTernaryBlock(List<Block> switchCaseBlocks, Block ternaryBlock, Block switchBlock)
         {
             var targets = switchBlock.Targets;
 
@@ -126,17 +145,17 @@ namespace de4dot.code.deobfuscators.ConfuserEx
                 _instructionEmulator.Emulate(ternaryBlock.Instructions, 0, ternaryBlock.Instructions.Count);
 
                 if (_instructionEmulator.Peek().IsUnknown())
-                    throw new Exception("CRITICAL ERROR: STACK VALUE UNKNOWN");
+                    return Failed();
 
                 int? key = CalculateKey(switchBlock.SwitchData);
                 if (!key.HasValue)
-                    throw new Exception("CRITICAL ERROR: KEY HAS NO VALUE");
+                    return Failed();
 
                 int? switchCaseIndex = CalculateSwitchCaseIndex(switchBlock, switchBlock.SwitchData, key.Value);
                 if (!switchCaseIndex.HasValue)
-                    throw new Exception("CRITICAL ERROR: SWITCH CASE HAS NO VALUE");
-                if (targets.Count < switchCaseIndex)
-                    throw new Exception("CRITICAL ERROR: KEY OUT OF RANGE");
+                    return Failed();
+                if (switchCaseIndex < 0 || switchCaseIndex >= targets.Count)
+                    return Failed();
 
                 var targetBlock = targets[switchCaseIndex.Value];
                 targetBlock.SwitchData.Key = key;
@@ -151,6 +170,7 @@ namespace de4dot.code.deobfuscators.ConfuserEx
             //switchCaseBlock.Instructions.Clear();
             ternaryBlock.Add(new Instr(OpCodes.Pop.ToInstruction())); // don't add pop before both iterations have finished
             ternaryBlock.Processed = true;
+            return true;
         }
 
     
@@ -169,8 +189,8 @@ namespace de4dot.code.deobfuscators.ConfuserEx
             {
                 if (switchBlock.SwitchData.IsKeyHardCoded)
                 {
-                    ProcessHardcodedSwitch(switchBlock);
-                    modifications++;
+                    if (ProcessHardcodedSwitch(switchBlock))
+                        modifications++;
                     continue;
                 }
 
@@ -199,7 +219,7 @@ namespace de4dot.code.deobfuscators.ConfuserEx
 
                 if (failedCount > switchFallThroughs.Count)
                 {
-                    Console.WriteLine("Some blocks couldn't be processed!");
+                    Logger.v("Some ConfuserEx switch blocks could not be processed");
                     break;
                 }
 
@@ -221,11 +241,22 @@ namespace de4dot.code.deobfuscators.ConfuserEx
                     SetLocalSwitchKey(switchCaseBlock.SwitchData.Key.Value);
                 }
 
+                bool processed;
                 if (switchCaseBlock.IsTernary()) {
-                    ProcessTernaryBlock(switchFallThroughs, switchCaseBlock, switchBlock);
+                    processed = ProcessTernaryBlock(switchFallThroughs, switchCaseBlock, switchBlock);
+                    // A ternary block rewrites its two source blocks in sequence, so a failure can leave
+                    // the first one already rewritten. Do not retry it: that would rewrite it twice.
+                    if (!processed)
+                        switchCaseBlock.Processed = true;
                 }
                 else {
-                    ProcessBlock(switchFallThroughs, switchCaseBlock, switchBlock);
+                    processed = ProcessBlock(switchFallThroughs, switchCaseBlock, switchBlock);
+                }
+
+                if (!processed) {
+                    failedCount++;
+                    blockIndex++;
+                    continue;
                 }
 
                 failedCount = 0;
