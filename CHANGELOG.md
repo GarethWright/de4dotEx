@@ -1,6 +1,13 @@
-# Changelog
+﻿# Changelog
 
 Changes in this fork, on top of upstream GDATAAdvancedAnalytics/de4dotEx.
+
+## [3.10.2-loxyB4A] - 2026-09-21
+
+### Changed
+- Version bump only; no functional change since 3.10.1-loxyB4A.
+- The CflowConstantsInliner exception-handler fix from this fork has been submitted upstream
+  (GDATAAdvancedAnalytics/de4dotEx PR #41). If it is merged, drop the local commit on the next rebase.
 
 ## [3.10.1-loxyB4A] - 2026-09-21
 
