@@ -1,20 +1,31 @@
-﻿# Changelog
+# Changelog
 
-Changes in this fork, on top of upstream GDATAAdvancedAnalytics/de4dotEx.
+This fork tracks upstream [GDATAAdvancedAnalytics/de4dotEx](https://github.com/GDATAAdvancedAnalytics/de4dotEx).
+
+Fork releases use the upstream version they are based on plus a patch bump and the `-loxyB4A` tag, so
+`3.10.2-loxyB4A` means "upstream 3.10.0 + this fork's changes". Sections below are split into **this
+fork's changes** and, for context, **what upstream changed** in the releases we rebased onto.
+
+---
 
 ## [3.10.2-loxyB4A] - 2026-09-21
 
 ### Changed
-- Version bump only; no functional change since 3.10.1-loxyB4A.
-- The CflowConstantsInliner exception-handler fix from this fork has been submitted upstream
+- Version bump only; no functional change since `3.10.1-loxyB4A`.
+- The CflowConstantsInliner exception-handler fix below has been submitted upstream
   (GDATAAdvancedAnalytics/de4dotEx PR #41). If it is merged, drop the local commit on the next rebase.
+
+---
 
 ## [3.10.1-loxyB4A] - 2026-09-21
 
-Rebased onto upstream 3.10.0. Upstream's 3.9.0/3.10.0 .NET Reactor work (CoreCLR string-resource
-decryption, MethodsDecrypter mode 0 / 7.5.0.0, newer cflow) supersedes this fork's earlier
-split-keystream decrypter, which has been dropped. What remains are the fixes upstream does not have,
-all scoped to the `dr4` (.NET Reactor 4.x) deobfuscator.
+Rebased from upstream 3.8.0 onto **upstream 3.10.0**. Upstream's own .NET Reactor work in 3.9.0
+(CoreCLR string-resource decryption, MethodsDecrypter mode 0 / 7.5.0.0, newer call-based cflow)
+supersedes this fork's earlier split-keystream decrypter, which was **dropped** in the rebase — it is
+no longer needed, and its `DecrypterV5` name also collided with the `DecrypterV5` upstream added.
+
+What remains below are the fixes upstream does not have. All are scoped to the `dr4`
+(.NET Reactor 4.x) deobfuscator.
 
 ### Fixed
 - **CflowConstantsInliner no longer corrupts exception handlers / branch targets.**
@@ -24,18 +35,18 @@ all scoped to the `dr4` (.NET Reactor 4.x) deobfuscator.
   `KeyNotFoundException`, aborting deobfuscation of the whole assembly. The constant is now written in
   place (`OpCode`/`Operand`), preserving instruction identity.
 - **Decoy key arrays no longer break key/IV lookup.**
-  Key/IV extraction took the *first* `newarr 32` / `newarr 16` in the decrypter method. Newer builds
-  place decoy RVA-initialized arrays (`dup; ldtoken; call InitializeArray` feeding a `List<byte>`) ahead
-  of the real element-by-element key. Key and IV are now taken from the first `newarr` of the right size
-  that fully resolves, with a local-tracking literal scan as fallback. Applied to the V1/V2 path and to
-  the V4/V5 decrypters.
+  Key/IV extraction took the *first* `newarr 32` / `newarr 16` in the decrypter method. Some builds place
+  decoy RVA-initialized arrays (`dup; ldtoken; call InitializeArray` feeding a `List<byte>`) ahead of the
+  real element-by-element key. Key and IV are now taken from the first `newarr` of the right size that
+  fully resolves, with a local-tracking literal scan as fallback. Applied to the V1/V2 path and to the
+  V4/V5 decrypters.
 - **Methods-data header re-sync.**
   The methods decrypter skips leading header ints by counting `BinaryReader` pop calls in the decrypter.
   When those `ReadInt32` calls are hidden behind proxy wrappers the count is too low, so the method count
   was read as the patch count, garbage was patched into the image, and the parse died with
   `DataReaderException: Invalid argument value`. For the DNR 4.0+ (non-jitter) layout the parser now
   verifies that the header it read yields an entry list consuming the data exactly to its end, and if not,
-  searches for the header size that does. Runs only when the normal parse fails, so upstream's
+  searches for the header size that does. It runs only when the normal parse fails, so upstream's
   `popCallsCount == 1` and `mode == 0` CoreCLR paths are untouched.
 
 ### Added
@@ -55,6 +66,47 @@ all scoped to the `dr4` (.NET Reactor 4.x) deobfuscator.
   provably constant, and unreferenced anywhere. Disable with `--dr4-fold-predicates false`.
 
 ### Validated
-- 55 .NET Reactor protected assemblies.
-- Upstream 3.10.0 for comparison: fails two of them (one with a key failure and a crash, one
-  with a key failure). Both pass here.
+- 51 .NET Reactor-protected assemblies from one package, plus 3 related assemblies and one additional
+  protected sample: all save, 0 crashes, 0 key failures.
+- Upstream 3.10.0 for comparison fails 2 of those (one with a key failure plus crash, one with a key
+  failure); both pass with this fork's changes.
+
+---
+
+## Upstream releases this fork is based on
+
+Listed for context — these are upstream's changes, not this fork's.
+
+### Upstream [3.10.0]
+- Target .NET 10 runtime (build moved from `net8.0` to `net10.0`; `net48` solution unchanged).
+- Babel .NET: fix string decryption for some versions.
+- Babel .NET: fix constants decryption for modern versions.
+- Babel .NET: support a binary that had Babel applied twice in a row.
+- Fix net48 build.
+
+### Upstream [3.9.0]
+- .NET Reactor: add support for string resource decryption in CoreCLR samples.
+- .NET Reactor: fix MethodsDecrypter mode 0 for CoreCLR samples.
+- .NET Reactor: fix MethodsDecrypter for 7.5.0.0.
+- .NET Reactor: fix resource decryption for newer versions.
+- .NET Reactor: fix newer/different call-based cflow obfuscation.
+- .NET Reactor: fix rare CalculateMagic issue during resource decryption.
+- .NET Reactor: fix proxy decryption CalculateMagic for some 6.x versions.
+- .NET Reactor: add support for endfilter and endfinally VM opcodes.
+- .NET Reactor: fix rare issue with detecting conv VM opcodes.
+- .NET Reactor: fix rare exception in CflowDeobfuscator.
+- ConfuserEx: fix lzma method detection for some Confuser.Core samples.
+- PrintNewTokens: lower log level to VeryVerbose.
+- Fix a bunch of long-standing warnings; CI updates; fix net48 build.
+
+---
+
+## Superseded fork history (pre-rebase, based on upstream 3.8.0)
+
+These fork releases predate the rebase and are kept for reference only. Their headline feature (a
+split-method keystream string decrypter, `DecrypterV5`) was dropped once upstream 3.9.0 covered the same
+samples.
+
+- **3.9.1-loxyB4A** — methods decrypter: decoy key arrays and header re-sync (both carried forward above).
+- **3.9.0-loxyB4A** — split-method keystream string decryption; CflowConstantsInliner instruction-identity
+  fix (carried forward above); opaque-predicate folding (carried forward above).
