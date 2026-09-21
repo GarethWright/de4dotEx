@@ -66,6 +66,27 @@ nothing.
 
 ---
 
+## [3.10.3-loxyB4A] - 2026-09-21
+
+### Fixed
+- **Init-call trampolines no longer leave dangling calls (invalid IL).** .NET Reactor does not always call
+  its init methods directly from `.cctor` or the entry point - it can route the call through a small
+  `<Module>` trampoline. de4dot removed the init method’s whole type but only stripped calls to it from the
+  entry point and from methods literally named `.cctor`, so the trampoline’s call survived and was written
+  as `call null`. That is invalid IL in a method reachable from the module initializer, so the output would
+  not load. `AddCctorInitCallToBeRemovedDeep` now also strips the call from the methods the cctors call,
+  mirroring what `AddEntryPointCallToBeRemoved` already does for the entry point.
+- **Metadata token obfuscator type is only removed when unreferenced.** A `<Module>` wrapper that forwards
+  its argument cannot be rewritten by `MetadataTokenObfuscator` (the token is not a constant), so removing
+  the type unconditionally left the same kind of dangling call. The decision now happens in
+  `DeobfuscateEnd` behind `IsTypeCalled`, mirroring the existing decrypter-type handling.
+
+### Validated
+- 56-sample corpus of .NET Reactor protected assemblies: all save, 0 crashes, 0 key failures, and 0 errors
+  of any kind. Every output passes an IL validity scan (no null-operand calls, no references to removed
+  methods). Before the fix the affected sample produced invalid IL; the rest of the corpus was unaffected,
+  as the bug only triggers where Reactor uses these trampolines.
+
 ## [3.10.2-loxyB4A] - 2026-09-21
 
 ### Changed
