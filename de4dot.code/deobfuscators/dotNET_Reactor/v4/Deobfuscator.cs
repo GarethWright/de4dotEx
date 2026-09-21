@@ -597,7 +597,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					removeResourceResolver = true;
 				}
 				AddEntryPointCallToBeRemoved(resourceResolver.InitMethod);
-				AddCctorInitCallToBeRemoved(resourceResolver.InitMethod);
+				AddCctorInitCallToBeRemovedDeep(resourceResolver.InitMethod);
 			}
 			if (resourceResolver.Detected && !removeResourceResolver && !resourceResolver.FoundResource)
 				canRemoveDecrypterType = false;	// There may be calls to its .ctor
@@ -609,7 +609,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 
 			if (options.DecryptMethods && !methodsDecrypter.HasNativeMethods) {
 				AddResourceToBeRemoved(methodsDecrypter.Resource, "Encrypted methods");
-				AddCctorInitCallToBeRemoved(methodsDecrypter.Method);
+				AddCctorInitCallToBeRemovedDeep(methodsDecrypter.Method);
 			}
 			else
 				canRemoveDecrypterType = false;
@@ -630,14 +630,15 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				if (options.InlineMethods)
 					AddTypeToBeRemoved(assemblyResolver.Type, "Assembly resolver");
 				AddEntryPointCallToBeRemoved(assemblyResolver.InitMethod);
-				AddCctorInitCallToBeRemoved(assemblyResolver.InitMethod);
+				AddCctorInitCallToBeRemovedDeep(assemblyResolver.InitMethod);
 				DumpEmbeddedAssemblies();
 			}
 
-			if (options.InlineMethods)
-				AddTypeToBeRemoved(metadataTokenObfuscator.Type, "Metadata token obfuscator");
+			// Removal is decided in DeobfuscateEnd once the per-method passes have rewritten the token calls:
+			// a <Module> wrapper that forwards its argument cannot be rewritten (the token is not constant), and
+			// removing the type while such a call survives writes a dangling `call null`, i.e. invalid IL.
 
-			AddCctorInitCallToBeRemoved(emptyClass.Method);
+			AddCctorInitCallToBeRemovedDeep(emptyClass.Method);
 			AddCtorInitCallToBeRemoved(emptyClass.Method);
 			AddEntryPointCallToBeRemoved(emptyClass.Method);
 			if (options.InlineMethods)
@@ -683,6 +684,24 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			AddCallToBeRemoved(entryPoint, methodToBeRemoved);
 			foreach (var calledMethod in DotNetUtils.GetCalledMethods(module, entryPoint))
 				AddCallToBeRemoved(calledMethod, methodToBeRemoved);
+		}
+
+		// AddCctorInitCallToBeRemoved only matches methods literally named .cctor, but .NET Reactor does not
+		// always call its init methods straight from a cctor: it can route the call through a small <Module>
+		// trampoline. The call then survives while the init method’s type is removed, and the dangling call is
+		// written as `call null`, i.e. invalid IL. Mirror what AddEntryPointCallToBeRemoved already does for the
+		// entry point and also strip the call from the methods the cctors call.
+		void AddCctorInitCallToBeRemovedDeep(MethodDef methodToBeRemoved) {
+			if (methodToBeRemoved == null)
+				return;
+			AddCctorInitCallToBeRemoved(methodToBeRemoved);
+			foreach (var type in module.GetTypes()) {
+				var cctor = type.FindStaticConstructor();
+				if (cctor == null)
+					continue;
+				foreach (var calledMethod in DotNetUtils.GetCalledMethods(module, cctor))
+					AddCallToBeRemoved(calledMethod, methodToBeRemoved);
+			}
 		}
 
 		void DecryptResources() {
@@ -973,6 +992,13 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				new TypesRestorer(module).Deobfuscate();
 
 			RemoveFoldedOpaquePredicates();
+
+			if (options.InlineMethods) {
+				if (IsTypeCalled(metadataTokenObfuscator.Type))
+					Logger.v("Could not remove metadata token obfuscator type");
+				else
+					AddTypeToBeRemoved(metadataTokenObfuscator.Type, "Metadata token obfuscator");
+			}
 
 			var decrypterType = GetDecrypterType();
 			if (canRemoveDecrypterType && IsTypeCalled(decrypterType))
