@@ -154,6 +154,33 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 
 			tmp = methodsDataReader.ReadInt32();
 			methodsDataReader.Position -= 4;
+
+			// The header-skip heuristic above counts BinaryReader pop calls in the decrypter. Newer builds hide
+			// those ReadInt32 calls behind proxy wrappers, so it can under-count and mis-read the method count as
+			// the patch count. For the DNR 4.0+ (non-jitter) layout, verify that the parsed header yields a clean
+			// entry walk to end-of-data; if not, search for the header size that does.
+			if ((tmp & 0xFF000000) != 0x06000000 && (!hooksJitter || mode == 1)) {
+				bool newer45 = IsNewer45Decryption(encryptedResource.Method);
+				if (!IsValidEntryLayout(methodsData, (int)methodsDataReader.Position, patchCount, !newer45)) {
+					uint origPos = methodsDataReader.Position;
+					int headerInts = FindValidHeaderInts(methodsData, !newer45);
+					if (headerInts >= 0) {
+						methodsDataReader.Position = (uint)(headerInts * 4);
+						int newPatchCount = methodsDataReader.ReadInt32();
+						int newMode = methodsDataReader.ReadInt32();
+						if (!hooksJitter || newMode == 1) {
+							Logger.v("Methods data header re-synced: {0} leading ints, patchCount={1}, mode={2}", headerInts, newPatchCount, newMode);
+							patchCount = newPatchCount;
+							mode = newMode;
+							tmp = methodsDataReader.ReadInt32();
+							methodsDataReader.Position -= 4;
+						}
+						else
+							methodsDataReader.Position = origPos;
+					}
+				}
+			}
+
 			if ((tmp & 0xFF000000) == 0x06000000) {
 				// It's method token + rva. DNR 3.7.0.3 (and earlier?) - 3.9.0.1
 				methodsDataReader.Position += 8 * (uint)patchCount;
@@ -322,6 +349,48 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				}
 
 			return false;
+		}
+
+		// Returns true if, starting at patchesPos, skipping patchCount (rva,value) patches and then walking method
+		// entries — (rva, index, size) when oldCode, else (rva, dwordCount) with dwordCount*4 bytes — consumes the
+		// data exactly to its end (allowing one trailing byte, matching the parse loop's "Length - 1" bound).
+		static bool IsValidEntryLayout(byte[] data, int patchesPos, int patchCount, bool oldCode) {
+			if (patchesPos < 0 || patchCount < 0)
+				return false;
+			long p = patchesPos + (long)patchCount * 8;
+			int end = data.Length;
+			if (p > end)
+				return false;
+			int entries = 0;
+			while (p < end - 1) {
+				long hdr = oldCode ? 12 : 8;
+				if (p + hdr > end)
+					return false;
+				uint rva = BitConverter.ToUInt32(data, (int)p);
+				long size = oldCode ? BitConverter.ToInt32(data, (int)p + 8) : (long)BitConverter.ToUInt32(data, (int)p + 4) * 4;
+				if (rva == 0 || size < 0)
+					return false;
+				p += hdr;
+				if (p + size > end)
+					return false;
+				p += size;
+				entries++;
+			}
+			return entries > 0;
+		}
+
+		// Finds how many leading Int32s precede (patchCount, mode) such that the rest parses as a valid entry
+		// layout. Returns -1 if no candidate validates.
+		static int FindValidHeaderInts(byte[] data, bool oldCode) {
+			for (int n = 0; n <= 8; n++) {
+				int pos = n * 4;
+				if (pos + 8 > data.Length)
+					break;
+				int patchCount = BitConverter.ToInt32(data, pos);
+				if (IsValidEntryLayout(data, pos + 8, patchCount, oldCode))
+					return n;
+			}
+			return -1;
 		}
 
 		public static bool IsNewer45Decryption(MethodDef method) {

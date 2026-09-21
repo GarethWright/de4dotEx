@@ -1,4 +1,4 @@
-/*
+﻿/*
     Copyright (C) 2011-2015 de4dot@gmail.com
 
     This file is part of de4dot.
@@ -44,6 +44,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		BoolOption removeAntiStrongName;
 		BoolOption renameShort;
 		BoolOption devirtualize;
+		BoolOption foldOpaquePredicates;
 
 		public DeobfuscatorInfo()
 			: base(DEFAULT_REGEX) {
@@ -58,6 +59,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			removeAntiStrongName = new BoolOption(null, MakeArgName("sn"), "Remove anti strong name code", true);
 			renameShort = new BoolOption(null, MakeArgName("sname"), "Rename short names", false);
 			devirtualize = new BoolOption(null, MakeArgName("devirtualize"), "Devirtualize methods", true);
+			foldOpaquePredicates = new BoolOption(null, MakeArgName("fold-predicates"), "Fold constant opaque predicates (DNR anti-tamper field null-checks)", true);
 		}
 
 		public override string Name => THE_NAME;
@@ -77,6 +79,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				RemoveAntiStrongName = removeAntiStrongName.Get(),
 				RenameShort = renameShort.Get(),
 				Devirtualize = devirtualize.Get(),
+				FoldOpaquePredicates = foldOpaquePredicates.Get(),
 			});
 
 		protected override IEnumerable<Option> GetOptionsInternal() =>
@@ -92,6 +95,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				removeAntiStrongName,
 				renameShort,
 				devirtualize,
+				foldOpaquePredicates,
 			};
 	}
 
@@ -117,6 +121,14 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		bool canRemoveDecrypterType = true;
 		bool startedDeobfuscating = false;
 
+		// Static fields in the module that are never targeted by any stsfld (after de4dot has removed the
+		// anti-tamper init that used to write them). Such fields are permanently at their default value, so
+		// `field == null` / `field != null` opaque predicates over them fold to a constant.
+		HashSet<FieldDef> neverWrittenStaticFields;
+		// Predicate methods whose calls we folded to a constant somewhere in the assembly (candidates for
+		// removal in DeobfuscateEnd once we confirm no live reference remains).
+		HashSet<MethodDef> foldedPredicateMethods = new HashSet<MethodDef>();
+
 		internal class Options : OptionsBase {
 			public bool DecryptMethods { get; set; }
 			public bool DecryptBools { get; set; }
@@ -129,6 +141,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			public bool RemoveAntiStrongName { get; set; }
 			public bool RenameShort { get; set; }
 			public bool Devirtualize { get; set; }
+			public bool FoldOpaquePredicates { get; set; }
 		}
 
 		public override string Type => DeobfuscatorInfo.THE_TYPE;
@@ -537,11 +550,9 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			cflowInliner.InlineAllConstants();
 			AddTypeToBeRemoved(cflowInliner.Type, "Cflow constants type");
 
-			bool decryptStrings = Operations.DecryptStrings == OpDecryptString.Static;
-			if (decryptStrings)
-				stringDecrypter.Initialize(peImage, fileData, DeobfuscatedFile, ref decryptStrings);
-			if (!stringDecrypter.Detected || !decryptStrings)
-				FreePEImage();
+			// Initialize the boolean decrypter/inliner BEFORE string decryption. Some builds guard the
+			// split-keystream string-decrypter key behind boolean opaque predicates; the key extraction
+			// (via DeepDeobfuscateMethod) can only fold those away once booleanValueInliner is ready.
 			booleanDecrypter.Initialize(fileData, DeobfuscatedFile);
 			booleanValueInliner = new BooleanValueInliner();
 			emptyClass = new EmptyClass(module);
@@ -551,6 +562,14 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					return booleanDecrypter.Decrypt((int)args[0]);
 				});
 			}
+
+			bool decryptStrings = Operations.DecryptStrings == OpDecryptString.Static;
+			if (decryptStrings) {
+				stringDecrypter.DeepDeobfuscator = DeepDeobfuscateMethod;
+				stringDecrypter.Initialize(peImage, fileData, DeobfuscatedFile, ref decryptStrings);
+			}
+			if (!stringDecrypter.Detected || !decryptStrings)
+				FreePEImage();
 
 			if (decryptStrings) {
 				foreach (var info in stringDecrypter.DecrypterInfos) {
@@ -626,7 +645,37 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 
 			RemoveMethods();
 
+			ComputeNeverWrittenStaticFields();
+
 			startedDeobfuscating = true;
+		}
+
+		// Scan every method body for stsfld targets; any static FieldDef in the module NOT written by any
+		// stsfld is "never written" and therefore permanently at its default value.
+		void ComputeNeverWrittenStaticFields() {
+			neverWrittenStaticFields = new HashSet<FieldDef>();
+			if (!options.FoldOpaquePredicates)
+				return;
+			var written = new HashSet<FieldDef>();
+			foreach (var type in module.GetTypes()) {
+				foreach (var method in type.Methods) {
+					if (method.Body == null)
+						continue;
+					foreach (var instr in method.Body.Instructions) {
+						if (instr.OpCode.Code != Code.Stsfld)
+							continue;
+						var fd = ResolveToFieldDef(instr.Operand);
+						if (fd != null)
+							written.Add(fd);
+					}
+				}
+			}
+			foreach (var type in module.GetTypes()) {
+				foreach (var field in type.Fields) {
+					if (field.IsStatic && !written.Contains(field))
+						neverWrittenStaticFields.Add(field);
+				}
+			}
 		}
 
 		void AddEntryPointCallToBeRemoved(MethodDef methodToBeRemoved) {
@@ -655,8 +704,231 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 
 		public override bool DeobfuscateOther(Blocks blocks) => booleanValueInliner.Decrypt(blocks) > 0;
 
+		// Memoizes the result of evaluating a parameterless static method to a constant load: a non-null
+		// entry is the (opcode, operand) to inline in place of a `call M`; a present-but-null entry marks
+		// a method already determined NOT to be a constant predicate (so we don't re-evaluate it).
+		Dictionary<MethodDef, Instruction> predicateFoldCache = new Dictionary<MethodDef, Instruction>();
+
+		// Stronger single-method deobfuscation than ISimpleDeobfuscator.Deobfuscate: it additionally folds
+		// constant opaque-predicate calls, runs boolean-value inlining (DeobfuscateOther) and re-runs
+		// control-flow deobfuscation, so opaque predicates guarding the split-keystream string-decrypter
+		// key are folded away before the key is read. Handed to the string decrypter via
+		// StringDecrypter.DeepDeobfuscator. Best-effort: any failure leaves the method untouched and the
+		// caller falls back to plain extraction.
+		void DeepDeobfuscateMethod(MethodDef method) => DeepDeobfuscateMethod(method, new HashSet<MethodDef>());
+
+		void DeepDeobfuscateMethod(MethodDef method, HashSet<MethodDef> visited) {
+			if (method == null || !method.HasBody || method.Body.Instructions.Count == 0)
+				return;
+			try {
+				// Fold constant opaque-predicate calls IN PLACE first, so the now-constant conditions
+				// collapse when the cflow pass below runs.
+				FoldConstantPredicateCalls(method, visited);
+
+				var blocks = new Blocks(method);
+				var cflow = new BlocksCflowDeobfuscator(BlocksDeobfuscators);
+				cflow.Initialize(blocks);
+				cflow.Deobfuscate();
+				if (DeobfuscateOther(blocks))
+					cflow.Deobfuscate();
+				blocks.RepartitionBlocks();
+				blocks.GetCode(out var instructions, out var exceptionHandlers);
+				DotNetUtils.RestoreBody(method, instructions, exceptionHandlers);
+			}
+			catch {
+				// Leave the method as-is on any failure.
+			}
+		}
+
+		// Some DNR builds guard the key-building stelem writes with calls to parameterless, static,
+		// constant-returning opaque-predicate methods (e.g. `... ldnull; ldnull; ceq; ret` => always true,
+		// or `... ldnull; ret` => always null) which de4dot's Reactor cflow does not fold. Replace each
+		// such `call M` with the constant it always yields so the guarding branches become statically
+		// foldable.
+		void FoldConstantPredicateCalls(MethodDef method, HashSet<MethodDef> visited) {
+			var instrs = method.Body.Instructions;
+			for (int i = 0; i < instrs.Count; i++) {
+				var instr = instrs[i];
+				if (instr.OpCode.Code != Code.Call)
+					continue;
+				if (!(instr.Operand is MethodDef target) || target == method)
+					continue;
+				var constLoad = TryEvalConstantPredicate(target, visited);
+				if (constLoad == null)
+					continue;
+				// Mutate in place (opcode + operand). Creating a new Instruction object would corrupt
+				// branch/EH references that may point at this instruction.
+				instr.OpCode = constLoad.OpCode;
+				instr.Operand = constLoad.Operand;
+			}
+		}
+
+		// Returns an ldc.i4/ldnull Instruction if M is a parameterless static method whose body reduces to
+		// a single constant (int/bool or null) return; otherwise null. Recursively cleans M first so its
+		// own predicate calls and branches collapse, then emulates the resulting branch-free body.
+		Instruction TryEvalConstantPredicate(MethodDef m, HashSet<MethodDef> visited) {
+			if (m == null || !m.HasBody || !m.IsStatic)
+				return null;
+			var sig = m.MethodSig;
+			if (sig == null || sig.Params.Count != 0)
+				return null;
+			// Must push exactly one value (int/bool/object) so replacing `call M` keeps the stack balanced.
+			if (sig.RetType == null || sig.RetType.ElementType == ElementType.Void)
+				return null;
+
+			if (predicateFoldCache.TryGetValue(m, out var cached))
+				return cached;			// may be null == "known non-constant"
+			if (!visited.Add(m))
+				return null;			// cycle guard (do not cache: still being processed)
+			if (visited.Count > 60) {	// bound total work/depth
+				visited.Remove(m);
+				return null;
+			}
+
+			Instruction result = null;
+			try {
+				// Clean M in place: folds M's own predicate calls and collapses its branches.
+				DeepDeobfuscateMethod(m, visited);
+				result = EvalStraightLineConstant(m);
+			}
+			catch {
+				result = null;
+			}
+			finally {
+				visited.Remove(m);
+			}
+
+			predicateFoldCache[m] = result;	// cache success or known-failure (null)
+			return result;
+		}
+
+		// Read-only: emulates M's CURRENT (already-cleaned) body without mutating it, and returns the
+		// ldc.i4/ldnull constant it always yields, or null if the body isn't straight-line or doesn't reduce
+		// to a single int/bool/null constant. Reads of never-written static fields are treated as the field's
+		// default value. Used both by TryEvalConstantPredicate (after cleaning) and by the end-of-assembly
+		// dead-predicate census (on bodies the normal pipeline has already cleaned).
+		Instruction EvalStraightLineConstant(MethodDef m) {
+			if (m == null || !m.HasBody)
+				return null;
+			var instrs = m.Body.Instructions;
+			Instruction retInstr = null;
+			foreach (var instr in instrs) {
+				var fc = instr.OpCode.FlowControl;
+				if (fc == FlowControl.Return) {
+					if (retInstr != null)
+						return null;	// multiple rets => indeterminate
+					retInstr = instr;
+					continue;
+				}
+				// Anything that isn't straight-line (branch/throw/leftover call) => indeterminate.
+				if (fc != FlowControl.Next && fc != FlowControl.Meta)
+					return null;
+			}
+			if (retInstr == null)
+				return null;
+
+			var emu = new InstructionEmulator();
+			emu.Initialize(m, m.Parameters, m.Body.Variables, m.Body.InitLocals, true);
+			foreach (var instr in instrs) {
+				if (instr == retInstr)
+					break;
+				if (instr.OpCode.Code == Code.Nop)
+					continue;
+				// A read of a never-written static field always yields the field's default value.
+				// Feed that to the emulator directly so `field == null` predicates fold. Resolve the operand
+				// to a FieldDef so reads of a generic type's own static field (a MemberRef over a TypeSpec)
+				// are recognised too.
+				if (instr.OpCode.Code == Code.Ldsfld) {
+					var fd = ResolveToFieldDef(instr.Operand);
+					if (fd != null && neverWrittenStaticFields != null && neverWrittenStaticFields.Contains(fd)) {
+						var def = GetNeverWrittenFieldDefaultValue(fd);
+						if (def == null)
+							return null;
+						emu.Push(def);
+						continue;
+					}
+				}
+				emu.Emulate(instr);
+			}
+			var tos = emu.Pop();
+			if (tos is Int32Value iv && iv.AllBitsValid())
+				return Instruction.CreateLdcI4(iv.Value);
+			if (tos is NullValue)
+				return OpCodes.Ldnull.ToInstruction();
+			return null;
+		}
+
+		// The value a never-written static field always holds: 0 for a boolean/small-integer element type,
+		// null for a reference/pointer/generic type. Returns null (indeterminate) for anything else (e.g.
+		// floats, 64-bit ints, value-type structs) so we don't fold predicates we can't reason about.
+		static Value GetNeverWrittenFieldDefaultValue(FieldDef field) {
+			var sig = field.FieldSig?.Type;
+			if (sig == null)
+				return null;
+			switch (sig.ElementType) {
+			case ElementType.Boolean:
+			case ElementType.Char:
+			case ElementType.I1:
+			case ElementType.U1:
+			case ElementType.I2:
+			case ElementType.U2:
+			case ElementType.I4:
+			case ElementType.U4:
+				return new Int32Value(0);
+			case ElementType.Class:
+			case ElementType.Object:
+			case ElementType.String:
+			case ElementType.Array:
+			case ElementType.SZArray:
+			case ElementType.Ptr:
+			case ElementType.ByRef:
+			case ElementType.FnPtr:
+			case ElementType.Var:
+			case ElementType.MVar:
+			case ElementType.GenericInst:
+				return NullValue.Instance;
+			default:
+				return null;
+			}
+		}
+
 		public override void DeobfuscateMethodBegin(Blocks blocks) {
 			proxyCallFixer.Deobfuscate(blocks);
+			FoldConstantPredicateCallSites(blocks);
+		}
+
+		// Assembly-wide folding of `call M` where M is a parameterless static method that always returns a
+		// constant (an opaque predicate over never-written state). Runs BEFORE the cflow pass so the now
+		// constant branch conditions collapse. Replacing an Instr with a fresh Instr is safe in the Blocks
+		// model: branch targets are Block references, not instruction identities.
+		void FoldConstantPredicateCallSites(Blocks blocks) {
+			if (!options.FoldOpaquePredicates)
+				return;
+			foreach (var block in blocks.MethodBlocks.GetAllBlocks()) {
+				var instrs = block.Instructions;
+				for (int i = 0; i < instrs.Count; i++) {
+					try {
+						var instr = instrs[i];
+						if (instr.OpCode.Code != Code.Call)
+							continue;
+						if (!(instr.Operand is MethodDef target))
+							continue;
+						var constLoad = TryEvalConstantPredicate(target, new HashSet<MethodDef>());
+						if (constLoad == null)
+							continue;
+						Instruction repl;
+						if (constLoad.OpCode == OpCodes.Ldnull)
+							repl = OpCodes.Ldnull.ToInstruction();
+						else
+							repl = Instruction.CreateLdcI4(constLoad.GetLdcI4Value());
+						instrs[i] = new Instr(repl);
+						foldedPredicateMethods.Add(target);
+					}
+					catch {
+						// A failure to fold one call must not abort method processing.
+					}
+				}
+			}
 		}
 
 		public override void DeobfuscateMethodEnd(Blocks blocks) {
@@ -700,6 +972,8 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			if (options.RestoreTypes)
 				new TypesRestorer(module).Deobfuscate();
 
+			RemoveFoldedOpaquePredicates();
+
 			var decrypterType = GetDecrypterType();
 			if (canRemoveDecrypterType && IsTypeCalled(decrypterType))
 				canRemoveDecrypterType = false;
@@ -717,6 +991,148 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			FixEntryPoint();
 
 			base.DeobfuscateEnd();
+		}
+
+		// Resolve a call/ldftn operand to the MethodDef it targets, following MemberRef/MethodSpec (methods
+		// on generic type instantiations). Returns the def only if it lives in this module.
+		MethodDef ResolveToMethodDef(object operand) {
+			if (operand is MethodDef md)
+				return md;
+			try {
+				var resolved = (operand as IMethod)?.ResolveMethodDef();
+				if (resolved != null && resolved.Module == module)
+					return resolved;
+			}
+			catch { }
+			return null;
+		}
+
+		// Resolve a field operand to the FieldDef it targets, following MemberRef (fields on generic type
+		// instantiations). Returns the def only if it lives in this module.
+		FieldDef ResolveToFieldDef(object operand) {
+			if (operand is FieldDef fd)
+				return fd;
+			try {
+				var resolved = (operand as IField)?.ResolveFieldDef();
+				if (resolved != null && resolved.Module == module)
+					return resolved;
+			}
+			catch { }
+			return null;
+		}
+
+		// True if M is a safe-to-delete opaque predicate: a non-public, non-generic, parameterless static
+		// method (not the entry point) whose already-cleaned body reduces to a single constant load. The
+		// non-public restriction protects legitimate public API; the constant-body restriction protects any
+		// method with side effects. Callers additionally require M to be unreferenced before removing it.
+		bool IsRemovableConstantPredicate(MethodDef m, MethodDef entryPoint) {
+			if (m == null || m == entryPoint || m.Body == null || !m.IsStatic || m.IsPublic || m.HasGenericParameters)
+				return false;
+			var sig = m.MethodSig;
+			if (sig == null || sig.Params.Count != 0 || sig.RetType == null || sig.RetType.ElementType == ElementType.Void)
+				return false;
+			return EvalStraightLineConstant(m) != null;
+		}
+
+		// After the whole assembly has been processed and predicate calls folded, remove the now-dead
+		// opaque-predicate methods and their never-written state fields, but ONLY when provably unreferenced.
+		//
+		// Empirically (against the .NET Reactor DLLs this targets) almost none of these predicate methods
+		// still have a live call site by the time we get here: de4dot's normal cflow + method inliner have
+		// already inlined/collapsed the guarding branches, leaving the predicate methods (and their state
+		// fields) behind as orphan clutter. So removal cannot be gated purely on `foldedPredicateMethods`
+		// (that set is tiny); instead we remove every non-public, parameterless, static method that
+		// (a) provably reduces to a single constant load (an opaque predicate over never-written state) and
+		// (b) has zero remaining references anywhere in the module. A constant-returning method with no
+		// callers is dead code, so this is behaviour-preserving.
+		void RemoveFoldedOpaquePredicates() {
+			if (!options.FoldOpaquePredicates)
+				return;
+
+			// Pass 1: count method references (calls + ldftn) so we know which predicates are now callerless.
+			// Resolve the operand to a MethodDef even when it is a MemberRef/MethodSpec (e.g. a call to a
+			// method on a generic type instantiation) so callers of predicates on generic types are counted.
+			var referencedMethods = new HashSet<MethodDef>();
+			foreach (var type in module.GetTypes()) {
+				foreach (var method in type.Methods) {
+					if (method.Body == null)
+						continue;
+					foreach (var instr in method.Body.Instructions) {
+						switch (instr.OpCode.Code) {
+						case Code.Call:
+						case Code.Callvirt:
+						case Code.Ldftn:
+						case Code.Ldvirtftn:
+							var rmd = ResolveToMethodDef(instr.Operand);
+							if (rmd != null)
+								referencedMethods.Add(rmd);
+							break;
+						}
+					}
+				}
+			}
+
+			var entryPoint = module.EntryPoint;
+			var methodsToRemove = new HashSet<MethodDef>();
+			foreach (var type in module.GetTypes()) {
+				foreach (var method in type.Methods) {
+					if (referencedMethods.Contains(method))
+						continue;			// still called / has its address taken
+					if (!IsRemovableConstantPredicate(method, entryPoint))
+						continue;
+					methodsToRemove.Add(method);
+				}
+			}
+
+			// Pass 2: for field removal, collect the never-written fields actually READ by a predicate
+			// method we are about to remove (these are the genuine DNR state fields), and separately the
+			// fields referenced by any surviving method body. A state field is removable only if it was
+			// read by a removed predicate AND nothing that survives still references it. Tying removal to
+			// the predicate pattern avoids nuking unreferenced const/enum-member literals (which also have
+			// no stsfld and no ldsfld references, but must not be deleted).
+			var stateFieldsReadByRemovedPredicates = new HashSet<FieldDef>();
+			var referencedFields = new HashSet<FieldDef>();
+			foreach (var type in module.GetTypes()) {
+				foreach (var method in type.Methods) {
+					if (method.Body == null)
+						continue;
+					bool beingRemoved = methodsToRemove.Contains(method);
+					foreach (var instr in method.Body.Instructions) {
+						switch (instr.OpCode.Code) {
+						case Code.Ldsfld:
+						case Code.Ldsflda:
+						case Code.Stsfld:
+						case Code.Ldfld:
+						case Code.Ldflda:
+						case Code.Stfld:
+							var fd = ResolveToFieldDef(instr.Operand);
+							if (fd != null) {
+								if (beingRemoved) {
+									if (neverWrittenStaticFields != null && neverWrittenStaticFields.Contains(fd))
+										stateFieldsReadByRemovedPredicates.Add(fd);
+								}
+								else
+									referencedFields.Add(fd);
+							}
+							break;
+						}
+					}
+				}
+			}
+
+			int removedMethods = 0, removedFields = 0;
+			foreach (var m in methodsToRemove) {
+				AddMethodToBeRemoved(m, "DNR opaque predicate");
+				removedMethods++;
+			}
+			foreach (var f in stateFieldsReadByRemovedPredicates) {
+				if (!referencedFields.Contains(f)) {
+					AddFieldToBeRemoved(f, "DNR opaque predicate state field");
+					removedFields++;
+				}
+			}
+			if (removedMethods > 0 || removedFields > 0)
+				Logger.v("Removed {0} DNR opaque predicate method(s) and {1} state field(s)", removedMethods, removedFields);
 		}
 
 		void FixEntryPoint() {

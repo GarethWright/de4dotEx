@@ -1,4 +1,4 @@
-/*
+﻿/*
     Copyright (C) 2011-2015 de4dot@gmail.com
 
     This file is part of de4dot.
@@ -42,6 +42,11 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		MethodDef resourceDecrypterMethod;
 		EmbeddedResource encryptedDataResource;
 		IDecrypter decrypter;
+
+		// Optional stronger per-method deobfuscation than ISimpleDeobfuscator.Deobfuscate: it also folds
+		// boolean/constant opaque predicates, so a key guarded by them becomes statically readable.
+		// Supplied by the .NET Reactor deobfuscator; null elsewhere (plain deobfuscation is used).
+		public Action<MethodDef> DeepDeobfuscator { get; set; }
 
 		public DnrDecrypterType DecrypterTypeVersion => decrypter == null ? DnrDecrypterType.Unknown : decrypter.DecrypterType;
 		public TypeDef Type => resourceDecrypterMethod?.DeclaringType;
@@ -137,16 +142,16 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				decrypter = new DecrypterV3(resourceDecrypterMethod);
 			}
 			else if (decrypterType == DnrDecrypterType.V4) {
-				decrypter = new DecrypterV4(module, simpleDeobfuscator, resourceDecrypterMethod);
+				decrypter = new DecrypterV4(module, simpleDeobfuscator, resourceDecrypterMethod, DeepDeobfuscator);
 			}
 			else if (decrypterType == DnrDecrypterType.V5) {
-				decrypter = new DecrypterV5(module, simpleDeobfuscator, resourceDecrypterMethod);
+				decrypter = new DecrypterV5(module, simpleDeobfuscator, resourceDecrypterMethod, DeepDeobfuscator);
 			}
 			else {
-				var key = ArrayFinder.GetInitializedByteArray(resourceDecrypterMethod, 32);
+				var key = GetInitializedByteArrayAnyNewarr(resourceDecrypterMethod, 32);
 				if (key == null)
 					throw new ApplicationException("Could not find resource decrypter key");
-				var iv = ArrayFinder.GetInitializedByteArray(resourceDecrypterMethod, 16);
+				var iv = GetInitializedByteArrayAnyNewarr(resourceDecrypterMethod, 16);
 				if (iv == null)
 					throw new ApplicationException("Could not find resource decrypter IV");
 				if (NeedReverse())
@@ -166,6 +171,66 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				default: throw new ApplicationException("Unknown decrypter type");
 				}
 			}
+		}
+
+		// ArrayFinder.GetInitializedByteArray only inspects the first newarr of the requested size and
+		// stops at the next newarr. Walk every newarr of the size and take the first that fully resolves,
+		// then fall back to a local-tracking literal scan.
+		static byte[] GetInitializedByteArrayAnyNewarr(MethodDef method, int size) {
+			for (int i = 0; ; i++) {
+				if (!ArrayFinder.FindNewarr(method, ref i, out int found))
+					break;
+				if (found != size)
+					continue;
+				int idx = i;
+				var arr = ArrayFinder.GetInitializedByteArray(size, method, ref idx);
+				if (arr != null && arr.Length == size && arr.Length > 0)
+					return arr;
+			}
+			return GetByteArrayByLocal(method, size);
+		}
+
+		// Fallback: track the byte[] by the local it is stored into and collect every
+		// `ldloc L; ldc.i4 idx; ldc.i4 val; stelem.i1` write (last-write-wins). This is robust to
+		// up-front allocation of multiple arrays and to the per-index overwrite obfuscation DNR emits.
+		static byte[] GetByteArrayByLocal(MethodDef method, int size) {
+			var instrs = method.Body.Instructions;
+			var locals = method.Body.Variables;
+			for (int i = 0; i + 2 < instrs.Count; i++) {
+				if (!instrs[i].IsLdcI4() || instrs[i].GetLdcI4Value() != size)
+					continue;
+				if (instrs[i + 1].OpCode.Code != Code.Newarr)
+					continue;
+				if (!instrs[i + 2].IsStloc())
+					continue;
+				var arrayLocal = instrs[i + 2].GetLocal(locals);
+				if (arrayLocal == null)
+					continue;
+
+				var result = new byte[size];
+				var set = new bool[size];
+				for (int j = i + 3; j + 3 < instrs.Count; j++) {
+					if (instrs[j + 3].OpCode.Code != Code.Stelem_I1)
+						continue;
+					if (!instrs[j].IsLdloc() || instrs[j].GetLocal(locals) != arrayLocal)
+						continue;
+					if (!instrs[j + 1].IsLdcI4() || !instrs[j + 2].IsLdcI4())
+						continue;
+					int idx = instrs[j + 1].GetLdcI4Value();
+					if (idx < 0 || idx >= size)
+						continue;
+					result[idx] = (byte)instrs[j + 2].GetLdcI4Value();
+					set[idx] = true;
+				}
+
+				bool complete = true;
+				foreach (var b in set) {
+					if (!b) { complete = false; break; }
+				}
+				if (complete)
+					return result;
+			}
+			return null;
 		}
 
 		static int[] pktIndexes = new int[16] { 1, 0, 3, 1, 5, 2, 7, 3, 9, 4, 11, 5, 13, 6, 15, 7 };
@@ -708,19 +773,22 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 
 			public DnrDecrypterType DecrypterType => DnrDecrypterType.V4;
 
-			public DecrypterV4(ModuleDefMD module, ISimpleDeobfuscator simpleDeobfuscator, MethodDef origMethod) {
+			public DecrypterV4(ModuleDefMD module, ISimpleDeobfuscator simpleDeobfuscator, MethodDef origMethod, Action<MethodDef> deepDeobfuscator = null) {
 				if (!FindDecrypterMethod(origMethod))
 					throw new ApplicationException("Could not find decrypter method");
-				simpleDeobfuscator.Deobfuscate(decryptMethod);
+				if (deepDeobfuscator != null)
+					deepDeobfuscator(decryptMethod);
+				else
+					simpleDeobfuscator.Deobfuscate(decryptMethod);
 
 				if (!FindEmulateMethod(decryptMethod))
 					throw new ApplicationException("Could not find emulate method");
 				simpleDeobfuscator.Deobfuscate(emuMethod);
 
-				key = ArrayFinder.GetInitializedByteArray(decryptMethod, 32);
+				key = GetInitializedByteArrayAnyNewarr(decryptMethod, 32);
 				if (key == null)
 					throw new ApplicationException("Could not find resource decrypter key");
-				iv = ArrayFinder.GetInitializedByteArray(decryptMethod, 16);
+				iv = GetInitializedByteArrayAnyNewarr(decryptMethod, 16);
 				if (iv == null)
 					throw new ApplicationException("Could not find resource decrypter IV");
 				if (NeedReverse())
@@ -951,16 +1019,19 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 
 			public DnrDecrypterType DecrypterType => DnrDecrypterType.V5;
 
-			public DecrypterV5(ModuleDefMD module, ISimpleDeobfuscator simpleDeobfuscator, MethodDef origMethod) {
+			public DecrypterV5(ModuleDefMD module, ISimpleDeobfuscator simpleDeobfuscator, MethodDef origMethod, Action<MethodDef> deepDeobfuscator = null) {
 				if (!FindDecrypterMethod(origMethod))
 					throw new ApplicationException("Could not find decrypter method");
-				simpleDeobfuscator.Deobfuscate(_decryptMethod);
+				if (deepDeobfuscator != null)
+					deepDeobfuscator(_decryptMethod);
+				else
+					simpleDeobfuscator.Deobfuscate(_decryptMethod);
 
 				if (!FindEmulateMethod(_decryptMethod))
 					throw new ApplicationException("Could not find emulate method");
 				simpleDeobfuscator.Deobfuscate(_emuMethod);
 
-				_key = ArrayFinder.GetInitializedByteArray(_decryptMethod, 32);
+				_key = GetInitializedByteArrayAnyNewarr(_decryptMethod, 32);
 				if (_key == null)
 					throw new ApplicationException("Could not find resource decrypter key");
 				// iv is initialized but unused by algorithm

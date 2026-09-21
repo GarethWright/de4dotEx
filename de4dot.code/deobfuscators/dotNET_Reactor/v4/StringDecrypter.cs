@@ -59,6 +59,10 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		public IEnumerable<DecrypterInfo> DecrypterInfos => decrypterInfos;
 		public MethodDef OtherStringDecrypter => otherStringDecrypter;
 
+		// Optional stronger per-method deobfuscator (folds boolean opaque predicates) forwarded to the
+		// encrypted-resource key extraction. Set by the .NET Reactor deobfuscator before Initialize.
+		public Action<MethodDef> DeepDeobfuscator { get; set; }
+
 		public StringDecrypter(ModuleDefMD module) {
 			this.module = module;
 			encryptedResource = new EncryptedResource(module);
@@ -143,6 +147,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			this.peImage = peImage;
 			this.fileData = fileData;
 			try {
+				encryptedResource.DeepDeobfuscator = DeepDeobfuscator;
 				encryptedResource.Initialize(simpleDeobfuscator);
 
 				if (!encryptedResource.FoundResource)
