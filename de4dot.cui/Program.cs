@@ -1,4 +1,4 @@
-/*
+﻿/*
     Copyright (C) 2011-2015 de4dot@gmail.com
 
     This file is part of de4dot.
@@ -117,7 +117,13 @@ namespace de4dot.cui {
 				Logger.Instance.CanIgnoreMessages = !HasEnv(showAllMessagesEnvName);
 
 				Logger.n("");
-				Logger.n("de4dotEx v{0}", System.Reflection.Assembly.GetExecutingAssembly().GetName().Version);
+				var asm = Assembly.GetExecutingAssembly();
+				var infoVer = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+				// InformationalVersion carries the "3.10.1-loxyB4A" tag; strip any "+<sourcerevision>" suffix.
+				var verStr = string.IsNullOrEmpty(infoVer) ? asm.GetName().Version?.ToString() : infoVer.Split('+')[0];
+				Logger.n("de4dotEx v{0}", verStr);
+				Logger.n("  .NET Reactor: decoy-key arrays, methods-data header re-sync, opaque-predicate");
+				Logger.n("  folding, CflowConstantsInliner EH-safety. See CHANGELOG.md.");
 				Logger.n("");
 
 				var options = new FilesDeobfuscator.Options();
