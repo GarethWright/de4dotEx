@@ -1,10 +1,68 @@
-# Changelog
+﻿# Changelog
 
 This fork tracks upstream [GDATAAdvancedAnalytics/de4dotEx](https://github.com/GDATAAdvancedAnalytics/de4dotEx).
 
 Fork releases use the upstream version they are based on plus a patch bump and the `-loxyB4A` tag, so
 `3.10.2-loxyB4A` means "upstream 3.10.0 + this fork's changes". Sections below are split into **this
 fork's changes** and, for context, **what upstream changed** in the releases we rebased onto.
+
+---
+
+## Why this fork over upstream
+
+This fork is a **strict superset** of upstream 3.10.0: nothing upstream does is removed, disabled or
+reimplemented, so anything that works upstream works here. The differences are four changes to the
+`dr4` deobfuscator, and they matter in these specific ways.
+
+**1. It handles samples upstream still fails on.** Measured over the same corpus of .NET Reactor
+protected assemblies, same command line:
+
+| | assemblies processed | saved | crashes | key failures |
+|---|---|---|---|---|
+| Upstream 3.10.0 | 55 | 53 | 2 | 2 |
+| This fork | 55 | **55** | **0** | **0** |
+
+The two upstream failures are a protected assembly whose encrypted method bodies use a decoy key array
+and a proxied-`ReadInt32` header (upstream aborts before writing output), and one whose resource key is
+guarded by opaque predicates (upstream crashes on it through the CflowConstantsInliner bug; with only
+that crash fixed it still reports a key failure).
+
+**2. One of the fixes is a general crash, not a version quirk.** The CflowConstantsInliner
+instruction-identity bug aborts deobfuscation of the *entire assembly* whenever an inlined constant
+field happens to sit on an exception-handler boundary or branch target. It is not tied to a particular
+Reactor version — any sample can hit it. It has been submitted upstream as PR #41; if merged, this
+advantage disappears (by design).
+
+**3. The header parser validates instead of special-casing.** Upstream resolves methods-data header
+drift by adding per-version special cases to a heuristic that counts `BinaryReader` pop calls
+(`popCallsCount == 1`, `mode == 0`, …). That heuristic breaks whenever those calls are hidden behind
+proxy wrappers. This fork instead *checks* that the header it parsed yields an entry list consuming the
+data exactly to its end, and only searches for a different header size when that check fails — so it
+adapts to layouts nobody has catalogued yet. It is additive: it never runs when the normal parse
+succeeds, leaving upstream’s CoreCLR paths untouched.
+
+**4. Materially more readable output.** Reactor leaves behind per-class `static bool M() => field ==
+null` predicates whose backing field is never written after de4dot strips the anti-tamper init, plus the
+fake branches around them. Upstream leaves these in place; this fork folds and removes them. Measured,
+same assemblies, `--dr4-fold-predicates` off vs on:
+
+| assembly | predicate bodies (off → on) | decompiled lines (off → on) |
+|---|---|---|
+| large framework assembly | 206 → **0** | 14,340 → 12,905 |
+| smaller assembly | 20 → **0** | 2,169 → 2,026 |
+
+Removal is restricted to provably dead code (non-public, provably constant, unreferenced anywhere), and
+the public API surface of the output is byte-identical with the pass off vs on — only obfuscator
+plumbing is deleted. It can be turned off with `--dr4-fold-predicates false`.
+
+### Where upstream is ahead
+
+Worth being clear about the scope: upstream is the source of essentially all functionality here,
+including the .NET Reactor CoreCLR work in 3.9.0 that made this fork’s original split-keystream
+decrypter redundant, the Babel .NET and ConfuserEx fixes, the VM opcode support, and the .NET 10
+retarget. This fork carries four targeted changes on top and is rebased onto upstream rather than
+diverging from it. The right long-term outcome is for these to land upstream and the delta to shrink to
+nothing.
 
 ---
 
