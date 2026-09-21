@@ -66,6 +66,35 @@ nothing.
 
 ---
 
+## [3.10.4-loxyB4A] - 2026-09-21
+
+### Fixed
+- **ConfuserEx: switch-block crashes in `ControlFlowFixer`.** Two separate problems, both reachable on
+  real input:
+  - *Off-by-one bounds check.* `if (targets.Count < switchCaseIndex)` let `switchCaseIndex ==
+    targets.Count` through, so the following `targets[switchCaseIndex]` threw
+    `ArgumentOutOfRangeException`. Negative indices were not checked either. Now
+    `switchCaseIndex < 0 || switchCaseIndex >= targets.Count`.
+  - *Raw exceptions aborted the whole run.* A switch block not matching the expected ConfuserEx shape
+    threw `Exception("CRITICAL ERROR: ...")`, which escaped the per-method cflow pass and aborted
+    deobfuscation of the entire file. `DeobfuscateSwitchBlock` already knows how to give up on blocks it
+    cannot process, so `ProcessHardcodedSwitch`/`ProcessBlock`/`ProcessTernaryBlock` now return `bool`
+    and feed that path; the affected method is left in its original, still-valid form.
+
+  Every check in those methods runs before the block is mutated, so a failure leaves nothing
+  half-written. A ternary block rewrites its two source blocks in sequence, so on failure it is marked
+  processed to ensure it is not retried and rewritten twice. Input that already worked never hit these
+  paths, so its behaviour is unchanged by construction.
+
+### Validated
+- The reported failing case (ConfuserEx deobfuscator selected explicitly on a sample it could not
+  process) now runs to completion: exit 0, 0 errors, output written and structurally valid. Previously
+  it aborted with `CRITICAL ERROR: STACK VALUE UNKNOWN`.
+- 56-sample corpus unchanged: all save, 0 crashes, 0 key failures, 0 errors, all outputs pass IL
+  validation.
+- Caveat: this repository ships no ConfuserEx test samples, so no genuine ConfuserEx binary was
+  regression-tested; the no-change argument for working input is structural rather than empirical.
+
 ## [3.10.3-loxyB4A] - 2026-09-21
 
 ### Fixed
