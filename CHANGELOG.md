@@ -11,11 +11,12 @@ fork's changes** and, for context, **what upstream changed** in the releases we 
 ## Why this fork over upstream
 
 This fork is a **strict superset** of upstream 3.10.0: nothing upstream does is removed, disabled or
-reimplemented, so anything that works upstream works here. The differences are four changes to the
-`dr4` deobfuscator, and they matter in these specific ways.
+reimplemented, so anything that works upstream works here. The differences are a small set of targeted changes to the
+`dr4` (and one to the ConfuserEx) deobfuscator, and they matter in these specific ways.
 
-**1. It handles samples upstream still fails on.** Measured over the same corpus of .NET Reactor
-protected assemblies, same command line:
+**1. It handles samples upstream still fails on.** Measured at the time of the rebase over a 55-sample
+corpus of .NET Reactor protected assemblies, same command line (the corpus has since grown to 57, all
+of which pass here):
 
 | | assemblies processed | saved | crashes | key failures |
 |---|---|---|---|---|
@@ -60,11 +61,40 @@ plumbing is deleted. It can be turned off with `--dr4-fold-predicates false`.
 Worth being clear about the scope: upstream is the source of essentially all functionality here,
 including the .NET Reactor CoreCLR work in 3.9.0 that made this fork’s original split-keystream
 decrypter redundant, the Babel .NET and ConfuserEx fixes, the VM opcode support, and the .NET 10
-retarget. This fork carries four targeted changes on top and is rebased onto upstream rather than
+retarget. This fork carries a small set of targeted changes on top and is rebased onto upstream rather than
 diverging from it. The right long-term outcome is for these to land upstream and the delta to shrink to
 nothing.
 
 ---
+
+## [3.10.5-loxyB4A] - 2026-09-24
+
+### Fixed
+- **Key/IV now read correctly out of switch-dispatch decrypters.** On some builds the decrypter method is
+  a large switch-dispatch state machine whose key and IV arrays are filled across the flattened control
+  flow, guarded by constant opaque predicates. Emulating that body linearly mixes bytes written in
+  different states, so the extracted key was wrong and the decrypted methods blob was noise - the sizes
+  read from it were garbage, which threw out of the dnlib reader and aborted the run. The predicates are
+  now folded and the dispatch collapsed before the arrays are read: the deep deobfuscator is invoked on
+  the decrypter method in the V1/V2 key path (as the V4/V5 decrypters already did), is handed to the
+  methods decrypter too, and tolerates running before `DeobfuscateBegin` has created the boolean inliner
+  (the methods decrypter runs earlier in the pipeline).
+
+### Added
+- **Validation of the decrypted methods data before it is used.** `MethodsDecrypter.Find()` locates the
+  decrypter heuristically and can latch onto an unrelated method; patching the image with noise corrupts
+  it. If the parsed header does not yield an entry list that consumes the data exactly - for the old
+  token+rva, the non-jitter, or the jitter-hooked layout - de4dot now logs and continues without method
+  decryption rather than crashing. This is a loud fallback, not a fix: it does not trigger on any sample
+  in the corpus.
+
+### Validated
+- On an affected sample this is the difference between producing nothing and decrypting it: methods and
+  strings both decrypt, output grows 2.6 MB -> 5.8 MB, and decompiles to 147k lines instead of 82k, with
+  0 errors.
+- Corpus of 57 .NET Reactor protected assemblies: all save, 0 key failures, 0 crashes, 0 errors, and every
+  output passes an IL validity scan (no null-operand calls, no references to removed methods, no dangling
+  property/event accessors).
 
 ## [3.10.4-loxyB4A] - 2026-09-21
 
