@@ -38,6 +38,8 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		int totalEncryptedNativeMethods = 0;
 		long xorKey;
 
+		public Action<MethodDef> DeepDeobfuscator { get; set; }
+
 		public bool Detected => encryptedResource.Method != null;
 		public bool HasNativeMethods => methodToNativeMethod.Count > 0;
 		public TypeDef DecrypterType => encryptedResource.Type;
@@ -115,6 +117,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			if (encryptedResource.Method == null)
 				return false;
 
+			encryptedResource.DeepDeobfuscator = DeepDeobfuscator;
 			encryptedResource.Initialize(simpleDeobfuscator);
 			if (!encryptedResource.FoundResource)
 				return false;
@@ -179,6 +182,16 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 							methodsDataReader.Position = origPos;
 					}
 				}
+			}
+
+			// Sanity-check the parsed data before acting on it. Find() locates the decrypter heuristically and
+			// can latch onto an unrelated method (a large application method that also reads an embedded
+			// resource), in which case the "decrypted" bytes are noise: the sizes read from them are garbage,
+			// which both corrupts the image being patched and throws out of the dnlib reader, aborting the whole
+			// run. Bail out instead - the caller then simply continues without method decryption.
+			if (!MethodsDataLooksSane(methodsData, (int)methodsDataReader.Position, patchCount, mode, hooksJitter, tmp)) {
+				Logger.w("Encrypted methods data does not match a known layout; skipping method decryption");
+				return false;
 			}
 
 			if ((tmp & 0xFF000000) == 0x06000000) {
@@ -354,6 +367,46 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		// Returns true if, starting at patchesPos, skipping patchCount (rva,value) patches and then walking method
 		// entries — (rva, index, size) when oldCode, else (rva, dwordCount) with dwordCount*4 bytes — consumes the
 		// data exactly to its end (allowing one trailing byte, matching the parse loop's "Length - 1" bound).
+		// Walks the jitter-hooked entry list: (rva, index, size) followed by size bytes, after an int32 count.
+		static bool IsValidJitterEntryLayout(byte[] data, int patchesPos, int patchCount) {
+			if (patchesPos < 0 || patchCount < 0)
+				return false;
+			long p = patchesPos + (long)patchCount * 8;
+			int end = data.Length;
+			if (p + 4 > end)
+				return false;
+			p += 4;			// the entry count
+			int entries = 0;
+			while (p < end - 1) {
+				if (p + 12 > end)
+					return false;
+				uint rva = BitConverter.ToUInt32(data, (int)p);
+				long size = BitConverter.ToInt32(data, (int)p + 8);
+				if (rva == 0 || size < 0)
+					return false;
+				p += 12;
+				if (p + size > end)
+					return false;
+				p += size;
+				entries++;
+			}
+			return entries > 0;
+		}
+
+		// True if the header we parsed yields an entry list that consumes the data exactly, for whichever of
+		// the three layouts is about to be used.
+		bool MethodsDataLooksSane(byte[] data, int pos, int patchCount, int mode, bool hooksJitter, int tmp) {
+			if (pos < 0 || pos > data.Length)
+				return false;
+			if (patchCount < 0 || (long)pos + (long)patchCount * 8 > data.Length)
+				return false;
+			if ((tmp & 0xFF000000) == 0x06000000)
+				return true;			// old token+rva layout: bounds above are all we can cheaply check
+			if (!hooksJitter || mode == 1)
+				return IsValidEntryLayout(data, pos, patchCount, !IsNewer45Decryption(encryptedResource.Method));
+			return IsValidJitterEntryLayout(data, pos, patchCount);
+		}
+
 		static bool IsValidEntryLayout(byte[] data, int patchesPos, int patchCount, bool oldCode) {
 			if (patchesPos < 0 || patchCount < 0)
 				return false;

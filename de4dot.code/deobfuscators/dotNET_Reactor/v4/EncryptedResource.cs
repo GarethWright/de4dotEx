@@ -148,6 +148,10 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				decrypter = new DecrypterV5(module, simpleDeobfuscator, resourceDecrypterMethod, DeepDeobfuscator);
 			}
 			else {
+				// The key/IV arrays can be assembled across a switch-dispatch control flow guarded by constant
+				// opaque predicates. Emulating that linearly mixes values written in different states, so fold
+				// the predicates and collapse the dispatch first, then read the arrays.
+				DeepDeobfuscator?.Invoke(resourceDecrypterMethod);
 				var key = GetInitializedByteArrayAnyNewarr(resourceDecrypterMethod, 32);
 				if (key == null)
 					throw new ApplicationException("Could not find resource decrypter key");

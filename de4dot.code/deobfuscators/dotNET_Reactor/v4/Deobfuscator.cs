@@ -445,6 +445,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				return false;
 
 			var tokenToNativeCode = new Dictionary<uint,byte[]>();
+			methodsDecrypter.DeepDeobfuscator = DeepDeobfuscateMethod;
 			if (!methodsDecrypter.Decrypt(peImage, DeobfuscatedFile, ref dumpedMethods, tokenToNativeCode, unpackedNativeFile))
 				return false;
 
@@ -748,7 +749,8 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				var cflow = new BlocksCflowDeobfuscator(BlocksDeobfuscators);
 				cflow.Initialize(blocks);
 				cflow.Deobfuscate();
-				if (DeobfuscateOther(blocks))
+				// The methods decrypter runs before DeobfuscateBegin, so the boolean inliner may not exist yet.
+				if (booleanValueInliner != null && DeobfuscateOther(blocks))
 					cflow.Deobfuscate();
 				blocks.RepartitionBlocks();
 				blocks.GetCode(out var instructions, out var exceptionHandlers);
