@@ -153,9 +153,35 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				// the predicates and collapse the dispatch first, then read the arrays.
 				DeepDeobfuscator?.Invoke(resourceDecrypterMethod);
 				var key = GetInitializedByteArrayAnyNewarr(resourceDecrypterMethod, 32);
+				var iv = key == null ? null : GetInitializedByteArrayAnyNewarr(resourceDecrypterMethod, 16);
+				if (key == null || iv == null) {
+					// Newer builds write several different values to the same index from different dispatch
+					// states, so which one survives depends on the order the states run in and no amount of
+					// pattern matching can recover it. Run the state machine instead. Both arrays are taken
+					// from that run or neither is, so they cannot come from two different readings.
+					var encryptedBytes = encryptedDataResource?.CreateReader().ToArray();
+					var evaluated = DispatchEvaluator.Evaluate(module, resourceDecrypterMethod, encryptedBytes);
+
+					// Best case the run got far enough to decrypt the payload itself, which beats any
+					// reconstruction: no key, no keystream function, no guess about which variant this
+					// build is. The plaintext is the buffer the decrypter filled, so it is payload-sized.
+					var plaintext = encryptedBytes == null ? null : FindArrayOfSize(evaluated, encryptedBytes.Length);
+					if (plaintext != null && !AllZero(plaintext)) {
+						Logger.v("Decrypted DNR resource by evaluating the decrypter's switch dispatch");
+						decrypter = new DecrypterPlaintext(plaintext);
+						return;
+					}
+
+					var evaluatedKey = FindArrayOfSize(evaluated, 32);
+					var evaluatedIv = FindArrayOfSize(evaluated, 16);
+					if (evaluatedKey != null && evaluatedIv != null) {
+						Logger.v("Recovered DNR key/IV by evaluating the decrypter's switch dispatch");
+						key = evaluatedKey;
+						iv = evaluatedIv;
+					}
+				}
 				if (key == null)
 					throw new ApplicationException("Could not find resource decrypter key");
-				var iv = GetInitializedByteArrayAnyNewarr(resourceDecrypterMethod, 16);
 				if (iv == null)
 					throw new ApplicationException("Could not find resource decrypter IV");
 				if (NeedReverse())
@@ -175,6 +201,32 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				default: throw new ApplicationException("Unknown decrypter type");
 				}
 			}
+		}
+
+		// The decrypter allocates a number of byte arrays; pick the one the caller asked for. More than
+		// one array of the same size would make the choice a guess, so that yields nothing.
+		// A buffer the decrypter allocated but never filled reads as all zeroes, which would look like
+		// a successful decryption and produce a silently wrong result.
+		static bool AllZero(byte[] data) {
+			foreach (var b in data) {
+				if (b != 0)
+					return false;
+			}
+			return true;
+		}
+
+		static byte[] FindArrayOfSize(List<byte[]> arrays, int size) {
+			byte[] found = null;
+			if (arrays == null)
+				return null;
+			foreach (var arr in arrays) {
+				if (arr.Length != size)
+					continue;
+				if (found != null)
+					return null;
+				found = arr;
+			}
+			return found;
 		}
 
 		// ArrayFinder.GetInitializedByteArray only inspects the first newarr of the requested size and
@@ -266,6 +318,21 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					return resource;
 			}
 			return null;
+		}
+
+		// Wraps a payload the evaluator already decrypted. Encrypt is not supported: nothing is known
+		// about the transform that produced it, only its result.
+		class DecrypterPlaintext : IDecrypter {
+			readonly byte[] plaintext;
+
+			public DecrypterPlaintext(byte[] plaintext) => this.plaintext = plaintext;
+
+			public DnrDecrypterType DecrypterType => DnrDecrypterType.V2;
+
+			public byte[] Decrypt(EmbeddedResource resource) => plaintext;
+
+			public byte[] Encrypt(byte[] data) =>
+				throw new NotSupportedException("Can't re-encrypt a resource recovered by evaluation");
 		}
 
 		interface IDecrypter {

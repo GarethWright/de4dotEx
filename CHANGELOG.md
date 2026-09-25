@@ -67,6 +67,64 @@ nothing.
 
 ---
 
+## [3.10.6-loxyB4A] - 2026-09-25
+
+### Added
+
+- **Partial evaluator for flattened .NET Reactor decrypters** (`DispatchEvaluator`). Newer builds turn
+  the resource decrypter into a ~600-state switch dispatch driven by an arithmetic state variable, with
+  the dispatch header re-reading a static bool that one of the states latches. Key bytes are written to
+  the same index several times with different values from different states, so which write survives
+  depends on execution order and no amount of pattern matching over the IL can recover it - on the
+  sample that prompted this, 23 of the 32 key indices were written more than once (one of them five
+  times) and 65 writes were computed rather than literal. The state machine now gets run instead: a
+  bounded interpreter tracks integers, 64-bit values, doubles, primitive arrays, element references,
+  static fields and in-module object instances, follows branches whose condition is known, and stops as
+  soon as anything cannot be determined.
+
+  Where the run reaches the decryption loop it produces the plaintext outright, which is stronger than
+  recovering a key: no keystream function to locate, no guess about which decrypter variant the build
+  is. Otherwise it falls back to handing back the key and IV arrays. Modelled precisely, because the
+  decrypters depend on them: `IntPtr.Size` and `Environment.Is64Bit*` (both bitnesses are tried, since
+  an AnyCPU image does not pin it down), the assembly's public key token, `GetManifestResourceStream`
+  and `BinaryReader`, `RuntimeHelpers.InitializeArray`, `Array.Reverse`, `Array.Copy`,
+  `Buffer.BlockCopy`, and the `Marshal.Copy` overloads that read rather than write their array.
+
+  Nothing is guessed. An unmodelled opcode falls back to its declared stack effect with an Unknown
+  result, an array handed to something uninterpretable is marked untrustworthy, and an indeterminate
+  branch stops the run - so a partly-understood decrypter yields nothing rather than a plausible wrong
+  key. An all-zero buffer is rejected for the same reason. The run is bounded by a step count and a
+  60-second wall clock.
+
+  This is a **fallback**: it runs only where the existing extraction has already failed, so samples that
+  work today take exactly the path they take today.
+
+### Validated
+
+- 168 assemblies (54 .NET Reactor-protected), each run under both 3.10.5-loxyB4A and this build:
+
+  |                      | 3.10.5 | 3.10.6 |
+  |----------------------|--------|--------|
+  | saved                | 166    | 167    |
+  | key failures         | 1      | 0      |
+  | error lines          | 51     | 28     |
+
+  **166 of the outputs are byte-for-byte identical between the two builds, and none differ.** The only
+  change is the one assembly 3.10.5 could not decrypt at all, which now produces output. All 167 outputs
+  pass an IL validity scan (no null-operand calls, no references to removed methods, no dangling
+  property/event accessors).
+- On that assembly the decrypted methods blob goes from indistinguishable-from-random (entropy 7.999,
+  rejected by the layout guard added in 3.10.5) to structured data (entropy 6.151) that parses, and the
+  output grows from 2.2 MB with method decryption skipped to 3.95 MB with it applied, with 0 errors.
+- The one assembly that still fails to load does so identically under both builds: a pre-existing
+  `NullReferenceException` in the Agile_NET detector, unrelated to this work.
+
+### Known gaps
+
+- The string decrypter on that same assembly still reports "Could not find emulate method", and its VM
+  devirtualizer reports unknown virtual opcodes. Both predate this change and are untouched by it.
+
+---
 ## [3.10.5-loxyB4A] - 2026-09-24
 
 ### Fixed
