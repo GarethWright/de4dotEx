@@ -17,6 +17,7 @@
     along with de4dot.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using dnlib.PE;
@@ -45,6 +46,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		BoolOption renameShort;
 		BoolOption devirtualize;
 		BoolOption foldOpaquePredicates;
+		BoolOption unflattenStateMachines;
 
 		public DeobfuscatorInfo()
 			: base(DEFAULT_REGEX) {
@@ -60,6 +62,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			renameShort = new BoolOption(null, MakeArgName("sname"), "Rename short names", false);
 			devirtualize = new BoolOption(null, MakeArgName("devirtualize"), "Devirtualize methods", true);
 			foldOpaquePredicates = new BoolOption(null, MakeArgName("fold-predicates"), "Fold constant opaque predicates (DNR anti-tamper field null-checks)", true);
+			unflattenStateMachines = new BoolOption(null, MakeArgName("unflatten"), "Unflatten accumulator-driven state-machine control flow", true);
 		}
 
 		public override string Name => THE_NAME;
@@ -80,6 +83,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				RenameShort = renameShort.Get(),
 				Devirtualize = devirtualize.Get(),
 				FoldOpaquePredicates = foldOpaquePredicates.Get(),
+				UnflattenStateMachines = unflattenStateMachines.Get(),
 			});
 
 		protected override IEnumerable<Option> GetOptionsInternal() =>
@@ -96,6 +100,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				renameShort,
 				devirtualize,
 				foldOpaquePredicates,
+				unflattenStateMachines,
 			};
 	}
 
@@ -142,6 +147,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			public bool RenameShort { get; set; }
 			public bool Devirtualize { get; set; }
 			public bool FoldOpaquePredicates { get; set; }
+			public bool UnflattenStateMachines { get; set; }
 		}
 
 		public override string Type => DeobfuscatorInfo.THE_TYPE;
@@ -551,6 +557,10 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			cflowInliner.InlineAllConstants();
 			AddTypeToBeRemoved(cflowInliner.Type, "Cflow constants type");
 
+			// After devirtualization, so recovered bodies are covered, and after constant inlining, which
+			// can turn a field load into the constant the bookkeeping needs.
+			UnflattenStateMachines();
+
 			// Initialize the boolean decrypter/inliner BEFORE string decryption. Some builds guard the
 			// split-keystream string-decrypter key behind boolean opaque predicates; the key extraction
 			// (via DeepDeobfuscateMethod) can only fold those away once booleanValueInliner is ready.
@@ -703,6 +713,51 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				foreach (var calledMethod in DotNetUtils.GetCalledMethods(module, cctor))
 					AddCallToBeRemoved(calledMethod, methodToBeRemoved);
 			}
+		}
+
+		// Undo accumulator-driven control-flow flattening (see StateMachineUnflattener) in every method.
+		// The rewrite only redirects branches and turns bookkeeping into nops, which the regular cflow
+		// pass then removes along with the dead dispatchers. Each result must still have a consistent
+		// evaluation stack; one that does not is put back exactly as it was.
+		void UnflattenStateMachines() {
+			if (!options.UnflattenStateMachines)
+				return;
+			int unflattened = 0, restored = 0;
+			foreach (var type in module.GetTypes()) {
+				foreach (var method in type.Methods) {
+					if (!method.HasBody || method.Body.Instructions.Count == 0)
+						continue;
+					// Unflatten changes only opcodes and operands, never the instruction list itself.
+					var instrs = method.Body.Instructions;
+					var saved = new (OpCode opCode, object operand)[instrs.Count];
+					for (int i = 0; i < instrs.Count; i++)
+						saved[i] = (instrs[i].OpCode, instrs[i].Operand);
+					HashSet<Instruction> neutralised;
+					try {
+						neutralised = StateMachineUnflattener.Unflatten(method);
+					}
+					catch (Exception) {
+						neutralised = null;
+					}
+					bool changed = false;
+					for (int i = 0; i < instrs.Count && !changed; i++)
+						changed = instrs[i].OpCode != saved[i].opCode || instrs[i].Operand != saved[i].operand;
+					if (!changed)
+						continue;
+					if (neutralised == null || !dnlib.DotNet.Writer.MaxStackCalculator.GetMaxStack(instrs, method.Body.ExceptionHandlers, out _)) {
+						for (int i = 0; i < instrs.Count; i++) {
+							instrs[i].OpCode = saved[i].opCode;
+							instrs[i].Operand = saved[i].operand;
+						}
+						restored++;
+						Logger.v("Not unflattening {0}: the result is not consistent", Utils.RemoveNewlines(method));
+						continue;
+					}
+					unflattened++;
+				}
+			}
+			if (unflattened + restored > 0)
+				Logger.v("Unflattened {0} state-machine methods ({1} left as they were)", unflattened, restored);
 		}
 
 		void DecryptResources() {

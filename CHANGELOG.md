@@ -67,6 +67,62 @@ nothing.
 
 ---
 
+## [3.10.10-loxyB4A] - 2026-09-26
+
+### Fixed
+
+- **De4dot's instruction emulator treated `new T[<unknown>]` as an empty array** - silently corrupting
+  ordinary, unobfuscated code. `Emulate_Newarr` accepted any `Int32Value` whose `Value` was in range,
+  but an *unknown* value is stored as `Value == 0` with all bits marked invalid, so an array of unknown
+  size became a known zero-length array; `ldlen` on it then answered 0 and constant folding substituted
+  it. `Stelem`/`Ldelem` already required `AllBitsValid()`; `Newarr` now does too. The code is upstream
+  (de4dotEx), so every earlier build of this fork and upstream is affected.
+
+  This was found while validating the change below, and it is not specific to obfuscated code: de4dot
+  runs its cflow over every assembly. On its own the fix changes **21 of the 168 corpus outputs, 20 of
+  them clean libraries**. Checked against each library's original input, it restores `x.Length` in
+  about **155 methods across 20 assemblies** (97 in BouncyCastle alone) and a folded branch in 3 more,
+  and makes nothing worse anywhere. For example, in BouncyCastle's DTLS record layer every build so far
+  produced `SendDatagram(sender, array, 0, 0)` where the original is
+  `SendDatagram(sender, array, 0, array.Length)`. Where it hit a branch instead, reachable code was
+  deleted outright.
+
+### Added
+
+- **Module-wide state-machine unflattening** (`--dr4-unflatten`, default on). `StateMachineUnflattener`
+  (3.10.8), previously applied only to the VM interpreter, now runs over every method after
+  devirtualization and constant inlining and before the regular cflow pass. Each result must still have
+  a consistent evaluation stack, or the method is put back exactly as it was.
+
+### Validated
+
+- Two runs over the same 168 assemblies, so each change is visible on its own: the emulator fix alone
+  (above), then both together. The second is byte-identical to the first everywhere except the one
+  sample that uses this flattening; all 167 outputs pass IL validation; error lines unchanged.
+- On that sample, 2,553 methods are unflattened and none needed restoring. Decompiled: 238,437 ->
+  98,741 lines; `switch` statements 3,478 -> 222; state-machine arithmetic 13,236 lines -> 473; `goto`
+  10,014 -> 482; `while (true)` 5,804 -> 271. The string decrypter now finds its keystream on its own
+  from the unflattened code, and its table passes validation directly.
+- **Semantics were checked method by method, not just structure.** Per method, the multiset of real
+  operations (calls, object creation, field access, string loads) was compared against the raw
+  decrypted body with cflow disabled. With the emulator fix in place, only two methods differ between
+  the flattened and unflattened builds: `BuildFactory`, where the existing cflow reduces the whole
+  method to nothing on the flattened form and unflattening keeps all 15 operations (a second
+  pre-existing failure, fixed by this), and the protector's own methods decrypter, which loses a decoy
+  state. That check is also what found the emulator bug: an unflattened method briefly lost a
+  reachable call, traced through the pipeline to `BlockCflowDeobfuscator` resolving a length
+  comparison against a phantom zero.
+
+### Known gaps
+
+- Only one corpus sample uses this flattening, so the unflattener's semantic validation rests on that
+  sample's 2,553 methods. 473 lines of state arithmetic remain in it, in methods where the all-or-
+  nothing analysis could not resolve every edge and left the method unchanged.
+- The same comparison shows de4dot's regular cflow removing a few real operations (calls, field
+  accesses, string loads) from clean libraries independently of the emulator fix - 16 methods in
+  BouncyCastle, 21 in SharpCompress, 3 in Npgsql. Some may be legitimately dead; not investigated here.
+
+---
 ## [3.10.9-loxyB4A] - 2026-09-26
 
 ### Added
