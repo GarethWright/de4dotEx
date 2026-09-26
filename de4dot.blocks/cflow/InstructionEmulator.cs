@@ -532,7 +532,10 @@ namespace de4dot.blocks.cflow {
         void Emulate_Newarr(Instruction instr)
         {
             var val = valueStack.Pop();
-            if (val.IsInt32() && val is Int32Value { Value: < 500000 and >= 0 } arrSize)
+            // The size must be fully known. An unknown Int32Value still has Value == 0 (only its valid-bit
+            // mask says it is unknown), so without the check `new T[<unknown>]` became a known empty array,
+            // ldlen on it answered 0, and a branch on the length was "resolved" - deleting reachable code.
+            if (val.IsInt32() && val is Int32Value { Value: < 500000 and >= 0 } arrSize && arrSize.AllBitsValid())
             {
                 var arr = new List<Value>(arrSize.Value);
                 for (int i = 0; i < arrSize.Value; i++) {
