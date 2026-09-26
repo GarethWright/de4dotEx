@@ -73,6 +73,16 @@ internal class HandlerMapper {
 	 */
 	private void FindHandlers(MethodDef interpreterMethod) {
 		interpreterMethod = DotNetUtils.Clone(interpreterMethod);
+
+		// Some builds flatten the interpreter with an accumulator-driven state machine that the regular
+		// cflow pass leaves in place, so each handler is scattered across dispatch states with
+		// bookkeeping spliced into it and no pattern can match. Undo that first. The bookkeeping it
+		// neutralises is left in place as nops (so exception handler ranges stay valid) and skipped
+		// below when a handler's instructions are collected.
+		var neutralised = StateMachineUnflattener.Unflatten(interpreterMethod) ?? new HashSet<Instruction>();
+		if (neutralised.Count > 0)
+			Logger.v("DRVM: unflattened interpreter state machine ({0} bookkeeping instructions)", neutralised.Count);
+
 		var insns = interpreterMethod.Body.Instructions;
 		Instruction? switchIns = null;
 		List<Local> trashLocals = new();
@@ -107,6 +117,10 @@ internal class HandlerMapper {
 				}
 			}
 		}
+		// Once the state machine is unflattened its dispatchers are unreachable, and the block sorter
+		// refuses to run with dead blocks present.
+		if (neutralised.Count > 0)
+			blocks.RemoveDeadBlocks();
 		blocks.RepartitionBlocks(); // Removes empty blocks.
 
 		int c = 0;
@@ -118,7 +132,7 @@ internal class HandlerMapper {
 				/*Console.WriteLine("{");
 				foreach (var ins in block.Instructions) Console.WriteLine(ins);
 				Console.WriteLine("}");*/
-				list.AddRange(block.Instructions.Select(i => i.Instruction));
+				list.AddRange(block.Instructions.Select(i => i.Instruction).Where(i => !neutralised.Contains(i)));
 			}
 
 			Handlers.Add(c++, new VMHandler(list));

@@ -67,6 +67,79 @@ nothing.
 
 ---
 
+## [3.10.8-loxyB4A] - 2026-09-26
+
+### Fixed
+
+- **VM devirtualization on builds whose interpreter is itself flattened.** The devirtualizer maps each
+  virtual opcode by matching its handler in the VM interpreter against known shapes. On some builds the
+  interpreter is flattened with an accumulator-driven state machine (`ldloc A; ldc; add; stloc S` into
+  `ldloc S; switch`) that the regular cflow pass cannot resolve, so every handler arrives scattered
+  across dispatch states with bookkeeping spliced into it, and almost nothing matches. On the sample
+  that prompted this, 26 of 176 handlers matched, so all 26 virtualized methods were skipped and 9,291
+  "Unknown virtual opcode" warnings were logged.
+
+  A new `StateMachineUnflattener` undoes this form first. The accumulator and state locals are only
+  ever written by those idioms, so their values can be computed exactly along real control flow; each
+  edge into a dispatcher then has one known destination and is pointed straight at it. It works
+  entirely in place - only branch operands change, and the bookkeeping becomes nops - so the
+  interpreter's exception handlers stay valid, and it is all or nothing: a local with any use outside
+  the idioms is treated as program data, and unless every reachable edge resolves to one destination
+  inside the same exception-handling region the method is left untouched. Matched handlers go from
+  26 to 109; the method the string decrypter depends on is among those that now devirtualize.
+
+- **String decryption on those builds.** With its init method devirtualized, the string decrypter no
+  longer fails - it succeeds and produces noise, because it finds its keystream by pattern and the
+  pattern now matches the wrong code. The string table is now validated (length-prefixed UTF-16
+  records laid end to end) before it is used. When it does not validate, the decrypter is run under
+  the dispatch evaluator instead and the one array that does validate is taken; if none does, string
+  decryption is turned off with a warning, as before. A table that parses end to end as UTF-16
+  records does not come from the wrong path by accident, so nothing is accepted on trust.
+
+- **Embedded resources** on the same builds: the resource decrypter is only found through a string
+  that is itself encrypted, so it was never reached before. It now is, and is decrypted by the
+  evaluator.
+
+### Added
+
+- **Framework bridge in the dispatch evaluator.** The string table is protected with real .NET
+  crypto: the code hashes its own PE sections, verifies the hash against an RSA signature, and only
+  then AES-decrypts the table through a `CryptoStream`. None of that is IL in the module, so the
+  evaluator now executes an explicit allow-list of framework types for real on the values it has
+  computed - symmetric ciphers, hashes, RSA verification, `CryptoStream`, `MemoryStream`,
+  `BinaryReader`, encodings, `BitConverter`. **Nothing from the module is ever executed**, only
+  framework code. The one file-system allowance is read-only access to the module's own file, which
+  is what the integrity check hashes; RSA keys are ephemeral so no key container is written.
+
+  Anything the bridge cannot run leaves every object involved marked untrustworthy. This matters: a
+  skipped `FromXmlString` would otherwise leave a random key in the RSA object, and the later
+  `VerifyHash` would return a confidently wrong `false`. That exact failure occurred during
+  development and was caught by this rule.
+
+- The evaluator also tracks string values, opens resources by the name actually passed (a decrypter
+  can read a different resource from the one it was located through), keeps boxed values and casts,
+  answers `Assembly.Location`, `Assembly.EntryPoint` and `File.Exists` for the module being processed,
+  and can be given concrete values for an int argument when a caller-side validator decides which run
+  to keep.
+
+### Validated
+
+- The same 168 assemblies: **166 outputs byte-for-byte identical to 3.10.7**; the one that differs is
+  the sample this targets. All 167 outputs pass IL validation, and error lines are unchanged (the
+  pre-existing Agile_NET crash, identical before and after).
+- On that sample: 890 -> 12,166 `ldstr` (1,661 -> 161,011 characters); the 4,303+ "could not find all
+  arguments" warnings go to zero; output grows from 3.95 MB to 6.19 MB; 0 errors, IL valid, with and
+  without renaming. Spot-checked strings are real application text. Unknown-opcode warnings go from
+  9,291 to 84.
+- Cost: that sample now takes about 18 s instead of about 5 s, almost all of it spent evaluating the
+  decrypters it could not previously get through.
+
+### Known gaps
+
+- 22 of the 26 virtualized methods on that sample are still skipped: 10 virtual opcodes (84
+  occurrences) still do not match a known handler shape.
+
+---
 ## [3.10.7-loxyB4A] - 2026-09-26
 
 ### Changed

@@ -1220,6 +1220,15 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			}
 		}
 
+		// Runs the decrypter method under the dispatch evaluator and returns every byte array it fully
+		// built. The caller decides which, if any, is the plaintext - it knows the format, this does not.
+		public List<byte[]> EvaluateArrays(int?[] intArgs = null, Func<List<byte[]>, bool> accept = null) {
+			if (resourceDecrypterMethod == null || encryptedDataResource == null)
+				return null;
+			return DispatchEvaluator.Evaluate(module, resourceDecrypterMethod, encryptedDataResource.CreateReader().ToArray(),
+				intArgs, accept);
+		}
+
 		public byte[] Decrypt() {
 			if (encryptedDataResource == null || decrypter == null)
 				throw new ApplicationException("Can't decrypt resource");

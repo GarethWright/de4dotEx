@@ -41,7 +41,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 	//
 	// This is a fallback: it runs only when the normal extraction has already failed, so samples that
 	// work today keep taking exactly the path they take today.
-	class DispatchEvaluator {
+	partial class DispatchEvaluator {
 		// Neither a value nor CLR null: "this could be anything". Distinct from null so that reference
 		// comparisons against null (the opaque predicate DNR leans on) still fold.
 		sealed class UnknownValue {
@@ -118,13 +118,26 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		// the plaintext comes out of running the decrypter rather than out of reconstructing what it
 		// would have computed.
 		sealed class StreamValue {
-			public byte[] Data;
-			public long Position;
-			public StreamValue(byte[] data) => Data = data;
+			public readonly byte[] Data;
+			// The same bytes as a real stream, for framework calls (see DispatchEvaluator.Host). Both
+			// sides move the one position.
+			public readonly System.IO.MemoryStream Real;
+			public long Position {
+				get => Real.Position;
+				set => Real.Position = value;
+			}
+			// Set when a call that may have moved or consumed the stream could not be followed.
+			public bool Poisoned;
+			public StreamValue(byte[] data) {
+				Data = data;
+				Real = new System.IO.MemoryStream(data, false);
+			}
 		}
 
 		sealed class BinaryReaderValue {
 			public StreamValue Stream;
+			// A real reader over the same stream, created the first time a framework call needs one.
+			public System.IO.BinaryReader Host;
 			public BinaryReaderValue(StreamValue stream) => Stream = stream;
 		}
 
@@ -161,6 +174,21 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				for (int i = 0; i < length; i++)
 					Items[i] = null;
 			}
+		}
+
+		// A string with a known value. Only a few things look at the contents - resource names above
+		// all, since a decrypter can read a different resource from the one it was found through -
+		// and everything else treats it as an opaque live reference.
+		sealed class StringValue {
+			public readonly string Value;
+			public StringValue(string value) => Value = value;
+		}
+
+		// A non-null reference whose only relevant property is that it exists - for example the
+		// assembly's entry point, which the decrypters only ever compare with null.
+		sealed class OpaqueValue {
+			public readonly string What;
+			public OpaqueValue(string what) => What = what;
 		}
 
 		// The result of `ldtoken <field>`, so InitializeArray can find the RVA data.
@@ -210,18 +238,26 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		// IntPtr.Size is a real fork in these decrypters (they branch between an x86 and an x64 path) and
 		// an AnyCPU image does not pin it down, so both are tried and the first that yields complete
 		// arrays wins. Nothing is mutated, so re-running is free of side effects.
-		public static List<byte[]> Evaluate(ModuleDefMD module, MethodDef method, byte[] resourceData = null) {
+		public static List<byte[]> Evaluate(ModuleDefMD module, MethodDef method, byte[] resourceData = null) =>
+			Evaluate(module, method, resourceData, null, null);
+
+		// As above, with concrete values for the method's int parameters (null entries stay Unknown),
+		// and a caller-supplied test for which run to keep. Some decrypters take a different path
+		// depending on an argument; trying a value is only sound because `accept` validates the
+		// result, so a wrong path is rejected rather than trusted.
+		public static List<byte[]> Evaluate(ModuleDefMD module, MethodDef method, byte[] resourceData,
+			int?[] intArgs, Func<List<byte[]>, bool> accept) {
 			if (module == null || method == null || !method.HasBody)
 				return null;
 			foreach (int pointerSize in new[] { 8, 4 }) {
-				var result = new DispatchEvaluator(module, pointerSize, resourceData).EvaluateOnce(method);
-				if (result != null && result.Count > 0)
+				var result = new DispatchEvaluator(module, pointerSize, resourceData).EvaluateOnce(method, intArgs);
+				if (result != null && result.Count > 0 && (accept == null || accept(result)))
 					return result;
 			}
 			return null;
 		}
 
-		List<byte[]> EvaluateOnce(MethodDef method) {
+		List<byte[]> EvaluateOnce(MethodDef method, int?[] intArgs) {
 			try {
 				// Seed the static fields the decrypter reads. A cctor that does not run to completion
 				// leaves the rest of the type's statics indeterminate rather than at their default value,
@@ -236,9 +272,14 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				}
 
 				var args = new object[method.Parameters.Count];
-				for (int i = 0; i < args.Length; i++)
-					args[i] = UnknownValue.Instance;
+				for (int i = 0; i < args.Length; i++) {
+					int? given = intArgs != null && i < intArgs.Length ? intArgs[i] : null;
+					args[i] = given.HasValue && method.Parameters[i].Type.ElementType == ElementType.I4
+						? (object)given.Value : UnknownValue.Instance;
+				}
 				Run(method, args, 1, out _);
+				if (hostRefusals.Count > 0)
+					Logger.vv("DNR dispatch evaluator: framework calls refused: {0}", string.Join(" | ", hostRefusals));
 				Logger.vv("DNR dispatch evaluator (pointer size {0}): steps={1} arrays={2} stop: {3}",
 					pointerSize, steps, createdArrays.Count, abortReason ?? "ran to completion");
 			}
@@ -377,7 +418,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					break;
 
 				case Code.Ldstr:
-					Push(stack, UnknownValue.Instance);
+					Push(stack, instr.Operand is string literal ? (object)new StringValue(literal) : UnknownValue.Instance);
 					break;
 
 				case Code.Ldtoken: {
@@ -718,11 +759,25 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				return true;
 			}
 
+			// A cast that would fail throws, which is not followed, so on the path being evaluated it
+			// succeeded and the reference is unchanged.
+			case Code.Castclass: {
+				var value = Pop(stack);
+				Push(stack, value == null || IsLiveReference(value) ? value : UnknownValue.Instance);
+				return true;
+			}
+			case Code.Box: {
+				var value = Pop(stack);
+				Push(stack, value is UnknownValue ? value : IsLiveReference(value) || value == null ? value : new BoxedValue(value));
+				return true;
+			}
+			case Code.Unbox_Any: {
+				var value = Pop(stack);
+				Push(stack, value is BoxedValue boxed ? boxed.Inner : IsLiveReference(value) ? value : UnknownValue.Instance);
+				return true;
+			}
 			case Code.Isinst:
-			case Code.Castclass:
-			case Code.Box:
 			case Code.Unbox:
-			case Code.Unbox_Any:
 				Pop(stack);
 				Push(stack, UnknownValue.Instance);
 				return true;
@@ -799,7 +854,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				// them even though the operands are not integers.
 				if (left == null && right == null)
 					return 1;
-				if (left == null && right is ArrayValue || right == null && left is ArrayValue)
+				if (left == null && IsLiveReference(right) || right == null && IsLiveReference(left))
 					return 0;
 			}
 			// Floating point arithmetic, for the round-trip idiom above.
@@ -849,6 +904,10 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			default: return UnknownValue.Instance;
 			}
 		}
+
+		static bool IsLiveReference(object value) =>
+			value is ArrayValue || value is RefArrayValue || value is ObjectValue || value is StringValue ||
+			value is HostValue || value is BoxedValue || value is StreamValue || value is BinaryReaderValue || value is OpaqueValue;
 
 		static object BinaryOpDouble(Code code, double a, double b) {
 			switch (code) {
@@ -923,7 +982,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					isTrue = l != 0;
 				else if (value == null)
 					isTrue = false;
-				else if (value is ArrayValue || value is RefArrayValue || value is ObjectValue)
+				else if (IsLiveReference(value))
 					isTrue = true;		// a tracked object is a live reference
 				else
 					return false;
@@ -1019,24 +1078,20 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				(sig.RetType != null && sig.RetType.ElementType != ElementType.Void);
 
 			if (code == Code.Newobj) {
-				if (called.DeclaringType?.FullName == "System.IO.BinaryReader" && args.Length >= 1) {
+				if (called.DeclaringType?.FullName == "System.IO.BinaryReader" && args.Length >= 1 && args[0] is StreamValue) {
 					Push(stack, new BinaryReaderValue(args[0] as StreamValue));
 					return true;
 				}
 				// A MemoryStream over a tracked array is readable, so following it keeps the run alive
 				// instead of poisoning the buffer that was just handed to it.
-				if (called.DeclaringType?.FullName == "System.IO.MemoryStream") {
-					if (args.Length >= 1 && args[0] is ArrayValue backing && backing.SetCount == backing.Length) {
-						var bytes = new byte[backing.Length];
-						for (int i = 0; i < bytes.Length; i++)
-							bytes[i] = (byte)backing.Elems[i];
-						Push(stack, new StreamValue(bytes));
-					}
-					else {
-						foreach (var arg in args)
-							Poison(arg);
-						Push(stack, UnknownValue.Instance);
-					}
+				// Any other MemoryStream constructor - notably the empty, writable one a CryptoStream decrypts
+				// into - is left to the framework bridge below.
+				if (called.DeclaringType?.FullName == "System.IO.MemoryStream" && args.Length == 1 &&
+				    args[0] is ArrayValue backing && !backing.Poisoned && backing.SetCount == backing.Length) {
+					var bytes = new byte[backing.Length];
+					for (int i = 0; i < bytes.Length; i++)
+						bytes[i] = (byte)backing.Elems[i];
+					Push(stack, new StreamValue(bytes));
 					return true;
 				}
 				var ctor = called.ResolveMethodDef();
@@ -1055,7 +1110,14 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				}
 			}
 			else {
-				if (TryEmulateKnownCall(called, args, out object knownResult, out bool knownPushes)) {
+				// Calls on a live framework object go straight to the framework; the hand-written models
+				// below only understand the evaluator's own stream and reader values.
+				bool onHostObject = false;
+				foreach (var arg in args) {
+					if (arg is HostValue)
+						onHostObject = true;
+				}
+				if (!onHostObject && TryEmulateKnownCall(called, args, out object knownResult, out bool knownPushes)) {
 					if (knownPushes)
 						Push(stack, knownResult);
 					return true;
@@ -1077,6 +1139,12 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				}
 			}
 
+			if (TryHostCall(called, code == Code.Newobj, args, out object hostResult)) {
+				if (hasReturnValue)
+					Push(stack, hostResult);
+				return true;
+			}
+
 			foreach (var arg in args)
 				Poison(arg);
 			if (hasReturnValue)
@@ -1088,6 +1156,11 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		bool TryEmulateKnownCall(IMethod called, object[] args, out object result, out bool pushes) {
 			result = UnknownValue.Instance;
 			pushes = true;
+			// A stream whose position can no longer be trusted answers nothing.
+			foreach (var arg in args) {
+				if (arg is StreamValue { Poisoned: true } || arg is BinaryReaderValue { Stream.Poisoned: true })
+					return false;
+			}
 			switch (called.DeclaringType?.FullName + "::" + called.Name) {
 			case "System.IntPtr::get_Size":
 			case "System.UIntPtr::get_Size":
@@ -1105,9 +1178,33 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			// these decrypters do; an unsigned assembly yields an empty token, not null, as at runtime.
 			// The payload the decrypter is about to read is the resource this EncryptedResource already
 			// located, so answer from it whichever overload is used and whatever name is passed.
-			case "System.Reflection.Assembly::GetManifestResourceStream":
-				if (resourceData != null)
+			case "System.Reflection.Assembly::GetManifestResourceStream": {
+				// Open the resource that is actually named when the name is known: a decrypter can read
+				// a different resource from the one it was located through. Only when the name itself is
+				// unknown fall back to the payload this evaluation was handed.
+				var named = args.Length == 2 && args[1] is StringValue resourceName ? FindResource(resourceName.Value) : null;
+				if (named != null)
+					result = new StreamValue(named);
+				else if (!(args.Length == 2 && args[1] is StringValue) && resourceData != null)
 					result = new StreamValue(resourceData);
+				return true;
+			}
+
+			// Integrity probes. De4dot is run over a file on disk, which is also the normal way the
+			// program runs, so answer them as that case: the assembly has a location, and it exists.
+			case "System.Reflection.Assembly::get_Location":
+				result = new StringValue(module.Location ?? string.Empty);
+				return true;
+
+			case "System.String::get_Length":
+				if (args.Length == 1 && args[0] is StringValue lengthOfString)
+					result = lengthOfString.Value.Length;
+				return true;
+
+			case "System.IO.File::Exists":
+				if (args.Length == 1 && args[0] is StringValue path && !string.IsNullOrEmpty(module.Location) &&
+					string.Equals(path.Value, module.Location, StringComparison.OrdinalIgnoreCase))
+					result = 1;
 				return true;
 
 			case "System.IO.Stream::get_Length":
@@ -1159,6 +1256,28 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					}
 					stream.Position += taken;
 					result = read;
+				}
+				return true;
+
+			// Whether the assembly is an executable. Answerable from the module, and like GetName it
+			// assumes the assembly being asked about is the one being deobfuscated.
+			case "System.Reflection.Assembly::get_EntryPoint":
+				result = module.EntryPoint != null ? new OpaqueValue("entry point") : null;
+				return true;
+
+			// Reference comparisons between reflection objects. Only decidable when both sides are null
+			// or values this evaluator created, where reference identity is exact.
+			case "System.Reflection.MethodInfo::op_Equality":
+			case "System.Reflection.MethodBase::op_Equality":
+			case "System.Reflection.Assembly::op_Equality":
+			case "System.Type::op_Equality":
+			case "System.Reflection.MethodInfo::op_Inequality":
+			case "System.Reflection.MethodBase::op_Inequality":
+			case "System.Reflection.Assembly::op_Inequality":
+			case "System.Type::op_Inequality":
+				if (args.Length == 2 && (args[0] == null || IsLiveReference(args[0])) && (args[1] == null || IsLiveReference(args[1]))) {
+					bool same = ReferenceEquals(args[0], args[1]);
+					result = called.Name.String == "op_Equality" ? (same ? 1 : 0) : (same ? 0 : 1);
 				}
 				return true;
 
@@ -1266,6 +1385,14 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			}
 		}
 
+		byte[] FindResource(string name) {
+			foreach (var resource in module.Resources) {
+				if (resource is EmbeddedResource embedded && embedded.Name == name)
+					return embedded.CreateReader().ToArray();
+			}
+			return null;
+		}
+
 		static void CopyElements(ArrayValue from, int fromIndex, ArrayValue to, int toIndex, int count) {
 			if (from.Poisoned || count < 0 || fromIndex < 0 || toIndex < 0 ||
 				fromIndex + count > from.Length || toIndex + count > to.Length) {
@@ -1319,6 +1446,18 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		}
 
 		void Poison(object value) {
+			switch (value) {
+			case HostValue host:
+				host.Poisoned = true;
+				return;
+			case StreamValue stream:
+				stream.Poisoned = true;
+				return;
+			case BinaryReaderValue reader:
+				if (reader.Stream != null)
+					reader.Stream.Poisoned = true;
+				return;
+			}
 			if (value is ElementRefValue elemRef)
 				value = elemRef.Array;
 			if (value is ArrayValue arr) {

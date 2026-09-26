@@ -154,12 +154,86 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					return;
 				Logger.v("Adding string decrypter. Resource: {0}", Utils.ToCsharpString(encryptedResource.Resource.Name));
 				decryptedData = encryptedResource.Decrypt();
+
+				// Where the strings are stored as length-prefixed UTF-16 records the table can be checked,
+				// and it has to be: the decrypter locates its keystream by pattern, and on some builds the
+				// pattern matches the wrong code and yields noise without failing. Accepting that would
+				// turn every string in the output into garbage, silently. If the table does not parse,
+				// run the decrypter instead and take whichever array it built that does.
+				if (UsesLengthPrefixedStrings() && !StringTableLooksSane(decryptedData)) {
+					// The accessor takes the string's index, and the decrypter it calls can branch on it, so an
+					// unknown index can stop the run short of the table. Try it unknown first, then the values
+					// that select a whole-table path; only a table that validates is ever kept.
+					byte[] evaluated = null;
+					foreach (var index in new int?[] { null, -1, 0 }) {
+						var arrays = encryptedResource.EvaluateArrays(new[] { index }, found => FindStringTable(found) != null);
+						evaluated = FindStringTable(arrays);
+						if (evaluated != null)
+							break;
+					}
+					if (evaluated == null)
+						throw new ApplicationException("Decrypted string table does not have the expected layout");
+					Logger.v("Decrypted string table by evaluating the decrypter");
+					decryptedData = evaluated;
+				}
 			}
 			catch (Exception ex) {
 				Logger.w($"Initializing StringDecrypter failed: {ex.Message}");
 				encryptedResource.Method = null;
 				decryptStrings = false;
 			}
+		}
+
+		// Decrypt() reads these decrypters' strings as a 32-bit length followed by that many bytes of
+		// UTF-16; the other layouts have their own key and are not checked here.
+		bool UsesLengthPrefixedStrings() {
+			if (decrypterInfos.Count == 0)
+				return false;
+			foreach (var info in decrypterInfos) {
+				if (info.key != null)
+					return false;
+			}
+			return true;
+		}
+
+		// A table of length-prefixed UTF-16 records laid end to end, covering the data exactly. Noise
+		// fails on the first length almost always; a strict decode catches the rest.
+		static bool StringTableLooksSane(byte[] data) {
+			if (data == null || data.Length < 4)
+				return false;
+			var strict = new UnicodeEncoding(false, false, true);
+			int offset = 0, records = 0;
+			while (offset < data.Length) {
+				if (offset + 4 > data.Length)
+					return false;
+				int length = BitConverter.ToInt32(data, offset);
+				if (length < 0 || (length & 1) != 0 || length > data.Length - offset - 4)
+					return false;
+				try {
+					strict.GetString(data, offset + 4, length);
+				}
+				catch (ArgumentException) {
+					return false;
+				}
+				offset += 4 + length;
+				records++;
+			}
+			return records > 0;
+		}
+
+		// The one array that parses as a string table. More than one would make the choice a guess.
+		static byte[] FindStringTable(List<byte[]> arrays) {
+			if (arrays == null)
+				return null;
+			byte[] found = null;
+			foreach (var array in arrays) {
+				if (!StringTableLooksSane(array))
+					continue;
+				if (found != null)
+					return null;
+				found = array;
+			}
+			return found;
 		}
 
 		void FindKeyIv(MethodDef method, out byte[] key, out byte[] iv) {
