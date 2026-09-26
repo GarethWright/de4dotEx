@@ -150,6 +150,19 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			}
 		}
 
+		// An array of references. Not merged with ArrayValue because the element values are
+		// arbitrary tracked objects rather than integers, and none of the byte-level machinery
+		// (InitializeArray, block copies, element refs) applies. Reactor keeps its per-type helper
+		// tables in these, and reaching the payload means reading one.
+		sealed class RefArrayValue {
+			public readonly object[] Items;
+			public RefArrayValue(int length) {
+				Items = new object[length];
+				for (int i = 0; i < length; i++)
+					Items[i] = null;
+			}
+		}
+
 		// The result of `ldtoken <field>`, so InitializeArray can find the RVA data.
 		sealed class FieldTokenValue {
 			public FieldDef Field;
@@ -213,10 +226,13 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				// Seed the static fields the decrypter reads. A cctor that does not run to completion
 				// leaves the rest of the type's statics indeterminate rather than at their default value,
 				// which would be a guess.
-				var cctor = method.DeclaringType?.FindStaticConstructor();
-				if (cctor != null && cctor != method && cctor.HasBody) {
-					if (Run(cctor, Array.Empty<object>(), 1, out _) == RunResult.Aborted)
-						MarkRemainingStaticsUnknown(method.DeclaringType);
+				if (method.DeclaringType != null) {
+					cctorsRun.Add(method.DeclaringType);
+					var cctor = method.DeclaringType.FindStaticConstructor();
+					if (cctor != null && cctor != method && cctor.HasBody) {
+						if (Run(cctor, Array.Empty<object>(), 1, out _) == RunResult.Aborted)
+							MarkRemainingStaticsUnknown(method.DeclaringType);
+					}
 				}
 
 				var args = new object[method.Parameters.Count];
@@ -291,6 +307,11 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					indexOf[instrs[i]] = i;
 				indexMaps[method] = indexOf;
 			}
+
+			// Entering a cctor counts as having run it, whether it was reached through EnsureCctorRun or
+			// called directly, so a static read inside it does not start the cctor again.
+			if (method.IsStaticConstructor && method.DeclaringType != null)
+				cctorsRun.Add(method.DeclaringType);
 
 			var locals = new object[method.Body.Variables.Count];
 			for (int i = 0; i < locals.Length; i++)
@@ -463,6 +484,8 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 
 				case Code.Ldsfld: {
 					var field = (instr.Operand as IField).ResolveFieldDef();
+					if (field != null)
+						EnsureCctorRun(field.DeclaringType, depth);
 					Push(stack, field != null ? GetStatic(field) : UnknownValue.Instance);
 					break;
 				}
@@ -502,6 +525,8 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 						createdArrays.Add(arr);
 						Push(stack, arr);
 					}
+					else if (length is int refSize && refSize >= 0 && refSize <= MAX_ARRAY_LENGTH && IsReferenceElementType(elemType))
+						Push(stack, new RefArrayValue(refSize));
 					else
 						Push(stack, UnknownValue.Instance);
 					break;
@@ -509,7 +534,30 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 
 				case Code.Ldlen: {
 					var target = Pop(stack);
+					if (target is RefArrayValue refArray) {
+						Push(stack, refArray.Items.Length);
+						break;
+					}
 					Push(stack, target is ArrayValue arr2 && !arr2.Poisoned ? (object)arr2.Length : UnknownValue.Instance);
+					break;
+				}
+
+				case Code.Stelem_Ref: {
+					var value = Pop(stack);
+					var index = Pop(stack);
+					var target = Pop(stack);
+					if (target is RefArrayValue refArray && index is int i && i >= 0 && i < refArray.Items.Length)
+						refArray.Items[i] = value;
+					break;
+				}
+
+				case Code.Ldelem_Ref: {
+					var index = Pop(stack);
+					var target = Pop(stack);
+					if (target is RefArrayValue refArray && index is int i && i >= 0 && i < refArray.Items.Length)
+						Push(stack, refArray.Items[i]);
+					else
+						Push(stack, UnknownValue.Instance);
 					break;
 				}
 
@@ -875,8 +923,8 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					isTrue = l != 0;
 				else if (value == null)
 					isTrue = false;
-				else if (value is ArrayValue)
-					isTrue = true;		// a tracked array is a live object reference
+				else if (value is ArrayValue || value is RefArrayValue || value is ObjectValue)
+					isTrue = true;		// a tracked object is a live reference
 				else
 					return false;
 				bool take = code == Code.Brtrue || code == Code.Brtrue_S ? isTrue : !isTrue;
@@ -975,6 +1023,22 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					Push(stack, new BinaryReaderValue(args[0] as StreamValue));
 					return true;
 				}
+				// A MemoryStream over a tracked array is readable, so following it keeps the run alive
+				// instead of poisoning the buffer that was just handed to it.
+				if (called.DeclaringType?.FullName == "System.IO.MemoryStream") {
+					if (args.Length >= 1 && args[0] is ArrayValue backing && backing.SetCount == backing.Length) {
+						var bytes = new byte[backing.Length];
+						for (int i = 0; i < bytes.Length; i++)
+							bytes[i] = (byte)backing.Elems[i];
+						Push(stack, new StreamValue(bytes));
+					}
+					else {
+						foreach (var arg in args)
+							Poison(arg);
+						Push(stack, UnknownValue.Instance);
+					}
+					return true;
+				}
 				var ctor = called.ResolveMethodDef();
 				if (ctor != null && ctor.Module == module && ctor.DeclaringType != null && !ctor.DeclaringType.IsValueType) {
 					var instance = new ObjectValue(ctor.DeclaringType);
@@ -1065,6 +1129,22 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			case "System.IO.BinaryReader::get_BaseStream":
 				if (args.Length == 1 && args[0] is BinaryReaderValue baseStreamOf)
 					result = baseStreamOf.Stream;
+				return true;
+
+			// The string decrypter reads its payload a field at a time rather than in one block, so
+			// the scalar reads matter as much as ReadBytes. All little-endian, as on every platform
+			// this runs on.
+			case "System.IO.BinaryReader::ReadByte":
+			case "System.IO.BinaryReader::ReadSByte":
+			case "System.IO.BinaryReader::ReadBoolean":
+			case "System.IO.BinaryReader::ReadInt16":
+			case "System.IO.BinaryReader::ReadUInt16":
+			case "System.IO.BinaryReader::ReadInt32":
+			case "System.IO.BinaryReader::ReadUInt32":
+			case "System.IO.BinaryReader::ReadInt64":
+			case "System.IO.BinaryReader::ReadUInt64":
+				if (args.Length == 1 && args[0] is BinaryReaderValue scalarReader && scalarReader.Stream != null)
+					result = ReadScalar(scalarReader.Stream, called.Name);
 				return true;
 
 			case "System.IO.BinaryReader::ReadBytes":
@@ -1158,6 +1238,34 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 
 		// Copy between two tracked arrays, carrying across which elements are known. Anything out of
 		// range poisons the destination rather than silently copying less.
+		// One scalar read, advancing the stream. Returns Unknown at end of stream rather than a
+		// zero, because the real call would have thrown and the run must not continue as if it had
+		// not.
+		static object ReadScalar(StreamValue stream, UTF8String name) {
+			int width;
+			switch (name) {
+			case "ReadByte": case "ReadSByte": case "ReadBoolean": width = 1; break;
+			case "ReadInt16": case "ReadUInt16": width = 2; break;
+			case "ReadInt32": case "ReadUInt32": width = 4; break;
+			case "ReadInt64": case "ReadUInt64": width = 8; break;
+			default: return UnknownValue.Instance;
+			}
+			if (stream.Position < 0 || stream.Position + width > stream.Data.Length)
+				return UnknownValue.Instance;
+			ulong raw = 0;
+			for (int i = 0; i < width; i++)
+				raw |= (ulong)stream.Data[stream.Position + i] << (i * 8);
+			stream.Position += width;
+			switch (name) {
+			case "ReadSByte": return (int)(sbyte)raw;
+			case "ReadByte": case "ReadBoolean": return (int)(byte)raw;
+			case "ReadInt16": return (int)(short)raw;
+			case "ReadUInt16": return (int)(ushort)raw;
+			case "ReadInt32": case "ReadUInt32": return unchecked((int)(uint)raw);
+			default: return unchecked((long)raw);
+			}
+		}
+
 		static void CopyElements(ArrayValue from, int fromIndex, ArrayValue to, int toIndex, int count) {
 			if (from.Poisoned || count < 0 || fromIndex < 0 || toIndex < 0 ||
 				fromIndex + count > from.Length || toIndex + count > to.Length) {
@@ -1186,6 +1294,22 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					value |= data[i * elemSize + b] << (b * 8);
 				arr.MarkSet(i, Truncate(arr.ElemType, value));
 			}
+		}
+
+		// Types whose cctor has been run (or is running). The CLR runs a cctor on first access to
+		// the type, and Reactor spreads its tables across several types, so without this a static
+		// read returns the default value instead of what the cctor put there - which reads as null
+		// and stops the run.
+		readonly HashSet<TypeDef> cctorsRun = new HashSet<TypeDef>();
+
+		void EnsureCctorRun(TypeDef type, int depth) {
+			if (type == null || !cctorsRun.Add(type))
+				return;
+			var cctor = type.FindStaticConstructor();
+			if (cctor == null || !cctor.HasBody)
+				return;
+			if (Run(cctor, Array.Empty<object>(), depth + 1, out _) == RunResult.Aborted)
+				MarkRemainingStaticsUnknown(type);
 		}
 
 		object GetStatic(FieldDef field) {
@@ -1226,6 +1350,19 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			default:
 				// 64-bit integers, floats, structs and pointers are not tracked.
 				return UnknownValue.Instance;
+			}
+		}
+
+		static bool IsReferenceElementType(ElementType elemType) {
+			switch (elemType) {
+			case ElementType.Class:
+			case ElementType.Object:
+			case ElementType.String:
+			case ElementType.SZArray:
+			case ElementType.Array:
+				return true;
+			default:
+				return false;
 			}
 		}
 

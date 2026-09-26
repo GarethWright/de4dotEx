@@ -119,7 +119,7 @@ namespace de4dot.cui {
 				Logger.n("");
 				var asm = Assembly.GetExecutingAssembly();
 				var infoVer = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-				// InformationalVersion carries the "3.10.6-loxyB4A" tag; strip any "+<sourcerevision>" suffix.
+				// InformationalVersion carries the "3.10.7-loxyB4A" tag; strip any "+<sourcerevision>" suffix.
 				var verStr = string.IsNullOrEmpty(infoVer) ? asm.GetName().Version?.ToString() : infoVer.Split('+')[0];
 				Logger.n("de4dotEx v{0}", verStr);
 				Logger.n("  .NET Reactor: flattened-dispatch partial evaluator, decoy-key arrays, methods-data");

@@ -67,6 +67,37 @@ nothing.
 
 ---
 
+## [3.10.7-loxyB4A] - 2026-09-26
+
+### Changed
+
+- **The dispatch evaluator now runs static constructors lazily**, the way the CLR does, instead of only
+  seeding the decrypter's own type. Without this, reading a static field of any other type returned that
+  field's default value - a value the running program would never see - so a decrypter that consults one
+  would get a wrong answer with no indication anything was wrong. Reference-typed arrays, the remaining
+  `BinaryReader` scalar reads (`ReadByte` through `ReadUInt64`), and `MemoryStream` over a tracked buffer
+  are modelled too, so a run reaches further before it has to stop.
+
+### Validated
+
+- The same 168 assemblies as 3.10.6: **all 167 outputs are byte-for-byte identical to 3.10.6** and none
+  differ. This is a fidelity and reach change, not a behaviour change on anything in the corpus.
+
+### Not fixed: string decryption on flattened V4 builds
+
+- Pointing the evaluator at the string decrypter as well was tried and **reverted**. It can be wired in,
+  and on the sample that motivated it the string decrypter does then initialise where it previously
+  failed - but the buffer the run produces is not actually decrypted (entropy 7.999, no readable text),
+  and nothing at that layer can tell a correct blob from an incorrect one. The methods path has the
+  layout guard added in 3.10.5 to catch exactly this; the string path has no equivalent, so a wrong blob
+  would be accepted and every decrypted string would be silently wrong. Guarding on an all-zero or
+  unchanged-from-ciphertext buffer was not sufficient - the buffer is neither.
+
+  Reporting "Could not find emulate method" and decrypting nothing is the better outcome, so that is
+  what it still does. Making this work needs the evaluator to get through the decrypt loop inside the
+  init helper, which it does not currently reach.
+
+---
 ## [3.10.6-loxyB4A] - 2026-09-25
 
 ### Added
