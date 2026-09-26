@@ -22,6 +22,8 @@
 
 using System;
 using System.Collections.Generic;
+using dnlib.DotNet;
+using System.Linq;
 using dnlib.DotNet.Emit;
 
 namespace de4dot.code.deobfuscators.dotNET_Reactor.v4.vm;
@@ -49,15 +51,87 @@ internal class PatternMatcher
 	public void MatchAll(HandlerMapper mapper) {
 		int numMatched = 0;
 		foreach (var entry in mapper.Handlers) {
+			IOpcodePattern? chosen = null;
+			bool conflicting = false;
 			foreach (var pat in _opcodePatterns) {
-				if (Match(pat, entry.Value.Instructions)) {
-					Logger.v($"Opcode match: {entry.Key} -> {pat.Opcode}");
-					_opcodes[entry.Key] = pat;
-					numMatched++;
-				}
+				if (!Match(pat, entry.Value.Instructions))
+					continue;
+				// Several patterns may describe the same opcode (old and new handler shapes); patterns for
+				// different opcodes matching one handler mean the handler is not understood, and taking
+				// either would devirtualize to wrong code.
+				if (chosen != null && chosen.Opcode != pat.Opcode)
+					conflicting = true;
+				chosen ??= pat;
 			}
+			if (chosen == null)
+				continue;
+			if (conflicting) {
+				Logger.w($"DRVM: handler {entry.Key} matches patterns for more than one opcode; leaving it unmapped");
+				continue;
+			}
+			Logger.v($"Opcode match: {entry.Key} -> {chosen.Opcode}");
+			_opcodes[entry.Key] = chosen;
+			numMatched++;
 		}
+		numMatched += MatchAddressOfLocalOrArgument(mapper);
 		Logger.v($"Matched opcodes: {numMatched}");
+		if (!Logger.Instance.IgnoresEvent(LoggerEvent.VeryVerbose)) {
+			foreach (var entry in mapper.Handlers)
+				Logger.vv("DRVM handler {0} = {1}", entry.Key, _opcodes.TryGetValue(entry.Key, out var p) ? p.Opcode.Name : "???");
+		}
+	}
+
+	// `ldloca` and `ldarga` are the same handler shape - push a holder object built from the operand
+	// and the interpreter - and differ only in which of the interpreter's arrays the holder refers to:
+	// the one the `ldloc` handler reads, or the one the `ldarg` handler reads. That needs both of those
+	// already mapped, so it is decided after the per-handler matching.
+	int MatchAddressOfLocalOrArgument(HandlerMapper mapper) {
+		var localsArray = ArrayReadBy(mapper, Code.Ldloc);
+		var argsArray = ArrayReadBy(mapper, Code.Ldarg);
+		if (localsArray == null || argsArray == null || localsArray == argsArray)
+			return 0;
+		int matched = 0;
+		foreach (var entry in mapper.Handlers) {
+			if (_opcodes.ContainsKey(entry.Key))
+				continue;
+			var instrs = entry.Value.Instructions;
+			if (!HandlerFacts.ReadsOperand(instrs) || HandlerFacts.Pops(instrs) != 0 || HandlerFacts.Pushes(instrs) != 1 ||
+			    HandlerFacts.CallsFramework(instrs))
+				continue;
+			// newobj Holder::.ctor(int32 slot, <interpreter>)
+			var holder = instrs.Where(i => i.OpCode.Code == Code.Newobj && i.Operand is IMethod m &&
+			                                 m.MethodSig is { Params.Count: 2 } sig && sig.Params[0].ElementType == ElementType.I4)
+			                  .Select(i => ((IMethod)i.Operand).DeclaringType.ResolveTypeDef()).FirstOrDefault();
+			if (holder == null)
+				continue;
+			var arrays = new HashSet<FieldDef>(holder.Methods.Where(m => m.HasBody)
+			    .SelectMany(m => m.Body.Instructions)
+			    .Where(i => i.OpCode.Code == Code.Ldfld && i.Operand is IField f && f.FieldSig?.Type.IsSZArray == true)
+			    .Select(i => ((IField)i.Operand).ResolveFieldDef()).Where(f => f != null)!);
+			bool refersToLocals = arrays.Contains(localsArray);
+			bool refersToArgs = arrays.Contains(argsArray);
+			if (refersToLocals == refersToArgs)
+				continue;	// neither, or both: not understood
+			var pattern = refersToLocals ? (IOpcodePattern)new LdlocaSemantic() : new LdargaSemantic();
+			Logger.v($"Opcode match: {entry.Key} -> {pattern.Opcode}");
+			_opcodes[entry.Key] = pattern;
+			matched++;
+		}
+		return matched;
+	}
+
+	// The interpreter array that the handler mapped to `opcode` indexes with its operand.
+	FieldDef? ArrayReadBy(HandlerMapper mapper, Code opcode) {
+		foreach (var entry in mapper.Handlers) {
+			if (!_opcodes.TryGetValue(entry.Key, out var pattern) || pattern.Opcode.Code != opcode)
+				continue;
+			var field = entry.Value.Instructions
+			    .Where(i => i.OpCode.Code == Code.Ldfld && i.Operand is IField f && f.FieldSig?.Type.IsSZArray == true)
+			    .Select(i => ((IField)i.Operand).ResolveFieldDef()).FirstOrDefault();
+			if (field != null)
+				return field;
+		}
+		return null;
 	}
 
 	public static bool Match(IPattern pattern, IList<Instruction> instructions) {

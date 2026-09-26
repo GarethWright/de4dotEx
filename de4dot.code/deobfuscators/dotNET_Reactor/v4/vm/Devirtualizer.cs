@@ -131,12 +131,24 @@ public class Devirtualizer {
 				if (!allKnown)
 					continue;
 
+				VMMethodLowering.ConcretizePrefixes(vmMethod, _module);
 				vmMethod.ResolveTokens(_module);
 				vmMethod.ResolveStrings(parser.Strings, _module);
-				vmMethod.ConcretizeStelem();
+				vmMethod.ConcretizeStelem(target);
+				VMMethodLowering.InferStructLocals(vmMethod, target);
+				VMMethodLowering.ConcretizeIndirect(vmMethod, target, _module);
 				//foreach (var ins in vmMethod.Instructions) Console.WriteLine(ins);
 
-				target.Body = GenCilBody(vmMethod, target.Parameters);
+				// Build the body and check it before it replaces anything: a wrong opcode mapping
+				// or operand shows up as an operand of the wrong kind or an inconsistent stack, and
+				// the method is then left virtualized instead of turned into invalid code.
+				var body = GenCilBody(vmMethod, target.Parameters);
+				var problem = CheckBody(body, target);
+				if (problem != null) {
+					Logger.w("DRVM: not devirtualizing {0}: {1}", target, problem);
+					continue;
+				}
+				target.Body = body;
 				DevirtualizedMethods.Add(target);
 			}
 			catch (Exception ex) {
@@ -147,10 +159,39 @@ public class Devirtualizer {
 		CanRemoveType = DevirtualizedMethods.Count == parser.MethodCount;
 	}
 
+	// Returns why the body cannot be used, or null if it can. Every operand must be of the kind its
+	// opcode requires, and the evaluation stack must be consistent on every path.
+	static string CheckBody(CilBody body, MethodDef target) {
+		foreach (var ins in body.Instructions) {
+			bool ok = ins.OpCode.OperandType switch {
+				OperandType.InlineNone => ins.Operand == null,
+				OperandType.InlineBrTarget or OperandType.ShortInlineBrTarget => ins.Operand is Instruction,
+				OperandType.InlineSwitch => ins.Operand is IList<Instruction>,
+				OperandType.InlineVar or OperandType.ShortInlineVar => ins.Operand is Local or Parameter,
+				OperandType.InlineField => ins.Operand is IField,
+				OperandType.InlineMethod => ins.Operand is IMethod,
+				OperandType.InlineType => ins.Operand is ITypeDefOrRef,
+				OperandType.InlineTok => ins.Operand is ITypeDefOrRef or IField or IMethod,
+				OperandType.InlineString => ins.Operand is string,
+				OperandType.InlineI or OperandType.ShortInlineI => ins.Operand is int or sbyte or byte,
+				OperandType.InlineI8 => ins.Operand is long,
+				OperandType.InlineR => ins.Operand is double,
+				OperandType.ShortInlineR => ins.Operand is float,
+				_ => true,
+			};
+			if (!ok)
+				return $"operand of {ins.OpCode} is {ins.Operand?.GetType().Name ?? "null"}";
+		}
+		if (!dnlib.DotNet.Writer.MaxStackCalculator.GetMaxStack(body.Instructions, body.ExceptionHandlers, out _))
+			return "inconsistent evaluation stack";
+		return null;
+	}
+
 	private CilBody GenCilBody(VMMethod method, ParameterList parameters) {
 		// Map VM instructions to dnlib instructions 1:1 at first.
 		var dnList = method.Instructions.Select(ins => new Instruction(ins.Opcode!, ins.Operand)).ToList();
-		var dnLocals = method.Locals.Select(elemType => new Local(elemType.ToTypeSig(_module.CorLibTypes))).ToList();
+		var dnLocals = method.Locals.Select((elemType, index) => new Local(method.LocalTypeOverrides.TryGetValue(index, out var exact)
+			? exact : elemType.ToTypeSig(_module.CorLibTypes))).ToList();
 
 		// Resolve operands that reference other instructions or locals.
 		foreach (var ins in dnList) {
@@ -158,9 +199,9 @@ public class Devirtualizer {
 				ins.Operand = dnList[(int)ins.Operand];
 			} else if (ins.OpCode == OpCodes.Switch) {
 				ins.Operand = ((int[])ins.Operand).Select(index => dnList[index]).ToArray();
-			} else if (ins.IsLdloc() || ins.IsStloc()) {
+			} else if (ins.IsLdloc() || ins.IsStloc() || ins.OpCode.Code is Code.Ldloca or Code.Ldloca_S) {
 				ins.Operand = dnLocals[(int)ins.Operand];
-			} else if (ins.IsLdarg() || ins.IsStarg()) {
+			} else if (ins.IsLdarg() || ins.IsStarg() || ins.OpCode.Code is Code.Ldarga or Code.Ldarga_S) {
 				ins.Operand = parameters[(int)ins.Operand];
 			}
 		}

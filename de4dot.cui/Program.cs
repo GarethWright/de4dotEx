@@ -119,11 +119,11 @@ namespace de4dot.cui {
 				Logger.n("");
 				var asm = Assembly.GetExecutingAssembly();
 				var infoVer = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-				// InformationalVersion carries the "3.10.8-loxyB4A" tag; strip any "+<sourcerevision>" suffix.
+				// InformationalVersion carries the "3.10.9-loxyB4A" tag; strip any "+<sourcerevision>" suffix.
 				var verStr = string.IsNullOrEmpty(infoVer) ? asm.GetName().Version?.ToString() : infoVer.Split('+')[0];
 				Logger.n("de4dotEx v{0}", verStr);
-				Logger.n("  .NET Reactor: flattened-dispatch evaluator, VM interpreter unflattening, validated");
-				Logger.n("  string tables, decoy-key arrays, methods-data header re-sync, predicate folding.");
+				Logger.n("  .NET Reactor: VM devirtualization (flattened interpreters, semantic opcode");
+				Logger.n("  patterns), dispatch evaluator, validated string tables, decoy-key arrays.");
 				Logger.n("  See CHANGELOG.md.");
 				Logger.n("");
 

@@ -67,6 +67,81 @@ nothing.
 
 ---
 
+## [3.10.9-loxyB4A] - 2026-09-26
+
+### Added
+
+- **VM opcodes recognised by what the handler does.** Upstream's handler patterns are whole
+  instruction sequences, and the set only covered the opcodes its samples used. On the sample that
+  prompted this, 10 opcodes had no pattern at all - `ldfld`, `ldflda`, `ldsflda`, `isinst`, `ldftn`,
+  `ldelem.ref`, `stind`, `ldloca`, `box`, `stobj` - blocking 22 of 26 virtualized methods. New
+  patterns (`PatternsSemantic.cs`) key on what cannot be renamed: the reflection and framework calls a
+  handler makes (`ResolveField` + `GetValue`, `IsAssignableFrom`, `GetFunctionPointer`,
+  `Array.GetValue`, `Activator.CreateInstance`), and its use of the VM stack - pops, pushes, and
+  whether what it pops is a *reference holder* (the VM's form of a managed pointer). `ldloca` and
+  `ldarga` share one handler shape and are told apart by which interpreter array the holder refers to,
+  compared against the handlers already mapped to `ldloc` and `ldarg`. `ldobj` and `initobj` are
+  recognised the same way.
+
+  A handler that matches patterns for different opcodes is now left unmapped instead of taking
+  whichever matched last. The opcode mapping for the sample was diffed before and after: no
+  previously mapped handler changed.
+
+- **Lowering for folded opcodes.** The VM folds every `stind` variant into one handler and implements
+  `ldelem.ref` generically; the concrete opcode (`stind.i4`, `stobj T`, `ldelem.u1`, `ldelem T`, ...)
+  is chosen from the type behind the address or array, found by walking back to the instruction that
+  produced it. That walk replaces upstream's stelem one, which gave up at any call (`Varpop`) and
+  required the array to come from a local; it now also follows `dup`, the array-initializer idiom.
+  Upstream's result is unchanged wherever it previously succeeded.
+
+- **`constrained.` recovered.** Every prefix in this VM is an empty handler, the same shape as `nop`,
+  so upstream mapped them all to `nop` - harmless for prefixes without an operand, but it dropped
+  `constrained. T`. An empty-handler instruction carrying a type token directly before a `callvirt`
+  (the only place `constrained.` can appear) is now emitted as that prefix.
+
+- **Exact types for struct and reference locals.** The VM only records coarse local types, and a
+  struct local came out as `object` - so `ldloca; stobj Guid` stored a struct into an object-typed
+  slot, which decompiles but is not type-safe IL. The real type is now inferred from how the local's
+  address is used (stored to, loaded from or initialised as T, `this` for a method of T, passed as a
+  `T&` argument, the target of `constrained. T`), and a reference-typed local is retyped when every
+  store into it has one exact static type. A local is only retyped when all uses agree.
+
+- **A validation gate before any body is installed.** Every operand must be of the kind its opcode
+  requires and the evaluation stack must be consistent on every path (dnlib's `MaxStackCalculator`);
+  otherwise the method stays virtualized. Before this, an operand of the wrong kind could reach the
+  writer and fail the whole file. The gate is what caught the dropped `constrained.`.
+
+### Validated
+
+- On the sample: **26 of 26 virtualized methods devirtualized** (4 in 3.10.8), 0 unknown opcodes (84),
+  0 refused, 0 errors. With every method devirtualized the VM runtime itself is removed: 22,893
+  decompiled lines gone and nothing left referencing it, where 11 files called into it before. Net of
+  that, about 9,800 lines of application code were recovered from bytecode; strings go from 12,166 to
+  12,352. Decompiled, the recovered methods read as the original code - for example an Authenticode
+  check (`WinVerifyTrust` with `WINTRUST_ACTION_GENERIC_VERIFY_V2`) with its `using` block intact,
+  which only appears when both the struct typing and the `constrained.` are right. No unsafe
+  pointer-casts of locals remain in the decompiled output (4 before the typing work).
+- The same 168 assemblies: **166 outputs byte-for-byte identical to 3.10.8**; the one that differs is
+  the sample. All 167 outputs pass IL validation; error lines unchanged (the pre-existing Agile_NET
+  crash).
+
+### Known gaps
+
+- **Only one sample in the corpus uses this VM**, so the new patterns and lowering are validated on
+  that one. What protects other samples is that every step refuses rather than guesses: the
+  ambiguity guard, the body gate, and type inference that only acts on agreement. Two behaviour
+  changes can affect other VM samples: a handler matching patterns for two different opcodes is now
+  left unmapped (upstream took the last), and a body that fails the gate is no longer installed.
+  Both trade a wrong result for an unfinished one.
+- No handler has been identified as `unbox.any`, so none is mapped: an earlier reading took the
+  `stobj` handler for it, which the reference-holder test corrected. 50 handlers remain unmapped;
+  none is used by the sample's virtualized methods.
+- Ordinary (non-virtualized) methods on this sample still contain accumulator-style flattening, as do
+  devirtualized bodies whose code was flattened before it was virtualized. `StateMachineUnflattener`
+  handles that form but is only applied to the VM interpreter; applying it module-wide is a separate
+  change that would alter every sample using the form.
+
+---
 ## [3.10.8-loxyB4A] - 2026-09-26
 
 ### Fixed

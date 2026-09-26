@@ -30,6 +30,8 @@ internal class VMMethod {
 	public int Token { get; set; }
 	public List<VMInstruction> Instructions { get; } = new();
 	public List<VMElemType> Locals { get; } = new();
+	// Exact types for locals the VM only typed coarsely (see VMMethodLowering.InferStructLocals).
+	public Dictionary<int, TypeSig> LocalTypeOverrides { get; } = new();
 	public List<VMExceptionHandler> ExceptionHandlers { get; } = new();
 
 	/**
@@ -48,6 +50,15 @@ internal class VMMethod {
 				case Code.Ldtoken:
 				case Code.Newobj:
 				case Code.Newarr:
+				// Opcodes recognised by their handler's behaviour (PatternsSemantic) carry tokens too.
+				case Code.Ldflda:
+				case Code.Ldsflda:
+				case Code.Isinst:
+				case Code.Box:
+				case Code.Stobj:
+				case Code.Ldobj:
+				case Code.Initobj:
+				case Code.Ldftn:
 					if (ins.Operand is not int token)
 						throw new Exception($"Operation mapped to {ins.Opcode} has unexpected operand {ins.Operand}");
 					ins.Operand = module.ResolveToken(token);
@@ -72,7 +83,7 @@ internal class VMMethod {
 	 * The VM maps all stelem variants to the same handler. This method tries to turn them
 	 * back into their correct concrete opcodes.
 	 */
-	public void ConcretizeStelem() {
+	public void ConcretizeStelem(MethodDef target) {
 		Dictionary<int, ElementType> locTypes = new();
 		// Find local variables initialized as arrays.
 		for (int i = 0; i < Instructions.Count - 1; i++) {
@@ -97,7 +108,11 @@ internal class VMMethod {
 
 		for (int i = 0; i < Instructions.Count; i++) {
 			if (Instructions[i].Opcode == OpCodes.Stelem) {
-				int arrayLoc = FindArrayLoad(i);
+				int arrayLoc = VMMethodLowering.FindStelemArrayLocal(this, target, i, out var element);
+				if (arrayLoc < 0) {
+					(Instructions[i].Opcode, Instructions[i].Operand) = VMMethodLowering.StoreElement(element!);
+					continue;
+				}
 				if (locTypes.TryGetValue(arrayLoc, out var storeType)) {
 					Instructions[i].Opcode = storeType switch {
 						ElementType.I1 or ElementType.U1 => OpCodes.Stelem_I1,
@@ -114,51 +129,5 @@ internal class VMMethod {
 					throw new Exception($"Unable to find type of array (local {arrayLoc}) used for stelem");
 			}
 		}
-	}
-
-	private int FindArrayLoad(int iFrom) {
-		int stackDebt = -3; // stelem going upwards: value, index, array
-		for (int i = iFrom - 1; i >= 0; i--) {
-			var ins = Instructions[i];
-			switch (ins.Opcode!.StackBehaviourPop) {
-				case StackBehaviour.Pop1:
-					stackDebt -= 1;
-					break;
-				case StackBehaviour.Pop1_pop1:
-				case StackBehaviour.Popref_pop1:
-				case StackBehaviour.Popref_popi:
-					stackDebt -= 2;
-					break;
-				case StackBehaviour.Pop0:
-					break;
-				default:
-					throw new Exception($"Unhandled StackBehaviourPop of {ins.Opcode}: {ins.Opcode.StackBehaviourPop}");
-			}
-			switch (ins.Opcode.StackBehaviourPush) {
-				case StackBehaviour.Push1:
-				case StackBehaviour.Pushi:
-				case StackBehaviour.Pushi8:
-				case StackBehaviour.Pushr4:
-				case StackBehaviour.Pushr8:
-				case StackBehaviour.Pushref:
-					stackDebt += 1;
-					break;
-				case StackBehaviour.Push1_push1:
-					stackDebt += 2;
-					break;
-				case StackBehaviour.Push0:
-					break;
-				default:
-					throw new Exception($"Unhandled StackBehaviourPush of {ins.Opcode}: {ins.Opcode.StackBehaviourPush}");
-			}
-
-			if (stackDebt == 0) {
-				if (Instructions[i].Opcode != OpCodes.Ldloc)
-					throw new Exception($"Expected ldloc for stelem array, got {Instructions[i].Opcode}");
-				return (int)Instructions[i].Operand!;
-			}
-		}
-
-		throw new Exception("Array load not found");
 	}
 }
