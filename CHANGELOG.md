@@ -67,6 +67,31 @@ nothing.
 
 ---
 
+## [3.10.11-loxyB4A] - 2026-09-28
+
+### Fixed
+
+- **.NET Reactor cflow folded real boolean calls as if they were opaque predicates**, deleting live
+  checks. `DotNetReactorCflowDeobfuscator` and `DotNetReactorCflowDeobfuscator2` (upstream code) replace
+  `call bool M(); brX` with a constant whenever the surrounding shape matches, and assume `M` returns
+  `true` unless its second-to-last instruction is `ldc.i4.0`. Nothing checked that `M` was actually a
+  constant. Once `MergeBlocks` joins a state-machine store (`ldc; stloc`) with a genuine
+  `call bool M(); brX`, the shape matches ordinary code, and the call and the branch it guards
+  disappear. A method is now only folded if it can be nothing but a constant: static, parameterless,
+  returning bool, straight-line, with no calls, no stores and a single `ret`.
+
+  Every change on the corpus restores code; nothing is removed anywhere. Examples: a CLI's
+  `if (!AuthService.IsLoggedIn()) return;` before it attaches a bearer token, a licence-tier
+  `IsOldCustomer()` check, and an application's `IsDemo()` gate. Each had been folded to `true`, so
+  the output read as if the check did not exist.
+
+### Validated
+
+- The same 168 assemblies: 164 of the 167 outputs are byte-identical to 3.10.10. The 3 that differ only gain
+  operations (4 methods; each restored call targets a method with real runtime logic); all outputs pass IL validation;
+  error lines unchanged.
+
+---
 ## [3.10.10-loxyB4A] - 2026-09-26
 
 ### Fixed

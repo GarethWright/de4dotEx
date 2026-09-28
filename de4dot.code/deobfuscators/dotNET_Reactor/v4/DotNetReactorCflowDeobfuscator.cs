@@ -47,13 +47,11 @@ class DotNetReactorCflowDeobfuscator : IBlocksDeobfuscator {
 			if (pop.OpCode.Code != Code.Pop)
 				continue;
 
-			if (call.Operand is not MethodDef { HasBody: true } method)
+			if (call.Operand is not MethodDef { HasBody: true } method || !OpaquePredicate.IsCandidate(method))
 				continue;
 			var methodInstrs = method.Body.Instructions;
-			if (methodInstrs.Count < 2)
-				continue;
 
-			var flag = method.ReturnType.FullName == typeof(bool).FullName && methodInstrs[methodInstrs.Count - 2].OpCode.Code != Code.Ldc_I4_0;
+			var flag = methodInstrs[methodInstrs.Count - 2].OpCode.Code != Code.Ldc_I4_0;
 			block.Replace(callIndex, 1, flag ? OpCodes.Ldc_I4_1.ToInstruction() : OpCodes.Ldc_I4_0.ToInstruction());
 
 			modified = true;
@@ -64,13 +62,11 @@ class DotNetReactorCflowDeobfuscator : IBlocksDeobfuscator {
 				// call method   (already replaced by block.Replace() at this point)
 				// brtrue (--> pop)
 				// pop
-				if (call.Operand is not MethodDef method2 || method2.DeclaringType != method.DeclaringType || method2.Parameters.Count != 0)
+				if (call.Operand is not MethodDef method2 || method2.DeclaringType != method.DeclaringType || !OpaquePredicate.IsCandidate(method2))
 					continue;
 				var methodInstrs2 = method2.Body.Instructions;
-				if (methodInstrs2.Count < 2)
-					continue;
 
-				var flag2 = method2.ReturnType.FullName == typeof(bool).FullName && methodInstrs2[methodInstrs2.Count - 2].OpCode.Code != Code.Ldc_I4_0;
+				var flag2 = methodInstrs2[methodInstrs2.Count - 2].OpCode.Code != Code.Ldc_I4_0;
 				block.Replace(callIndex - 1, 1, flag2 ? OpCodes.Ldc_I4_1.ToInstruction() : OpCodes.Ldc_I4_0.ToInstruction());
 			}
 		}
@@ -119,19 +115,54 @@ class DotNetReactorCflowDeobfuscator2 : IBlocksDeobfuscator {
 				    || !instrs[callIndex - 2].IsLdcI4())
 				continue;
 
-			if (call.Operand is not MethodDef { HasBody: true } method)
+			if (call.Operand is not MethodDef { HasBody: true } method || !OpaquePredicate.IsCandidate(method))
 				continue;
 
 			var methodInstrs = method.Body.Instructions;
-			if (methodInstrs.Count < 2)
-				continue;
-
-			var flag = method.ReturnType.FullName == typeof(bool).FullName && methodInstrs[methodInstrs.Count - 2].OpCode.Code != Code.Ldc_I4_0;
+			var flag = methodInstrs[methodInstrs.Count - 2].OpCode.Code != Code.Ldc_I4_0;
 			block.Replace(callIndex, 1, flag ? OpCodes.Ldc_I4_1.ToInstruction() : OpCodes.Ldc_I4_0.ToInstruction());
 
 			modified = true;
 		}
 
 		return modified;
+	}
+}
+
+// Both passes above fold `call M` to the constant M is assumed to return. The shapes they match also
+// occur in ordinary code once MergeBlocks joins a state-machine store with a real `call bool M(); brX`
+// (e.g. `ldc 1; stloc V_0; call bool IsLoggedIn(); brfalse`), and folding that deletes a live check.
+// Only fold methods that cannot be anything but a constant: static, parameterless, returning bool,
+// straight-line, with no calls and no stores, ending in the one `ret`.
+static class OpaquePredicate {
+	public static bool IsCandidate(MethodDef method) {
+		if (!method.HasBody || !method.IsStatic || method.Parameters.Count != 0)
+			return false;
+		if (method.ReturnType.ElementType != ElementType.Boolean)
+			return false;
+		var instrs = method.Body.Instructions;
+		if (instrs.Count < 2 || method.Body.HasExceptionHandlers)
+			return false;
+		for (int i = 0; i < instrs.Count; i++) {
+			var instr = instrs[i];
+			var fc = instr.OpCode.FlowControl;
+			if (fc == FlowControl.Return) {
+				if (i != instrs.Count - 1)
+					return false;
+				continue;
+			}
+			if (fc != FlowControl.Next && fc != FlowControl.Meta)
+				return false;
+			switch (instr.OpCode.Code) {
+			case Code.Stsfld: case Code.Stfld: case Code.Stobj: case Code.Initobj: case Code.Cpobj:
+			case Code.Cpblk: case Code.Initblk: case Code.Newobj: case Code.Newarr: case Code.Localloc:
+			case Code.Stind_I: case Code.Stind_I1: case Code.Stind_I2: case Code.Stind_I4: case Code.Stind_I8:
+			case Code.Stind_R4: case Code.Stind_R8: case Code.Stind_Ref:
+			case Code.Stelem: case Code.Stelem_I: case Code.Stelem_I1: case Code.Stelem_I2: case Code.Stelem_I4:
+			case Code.Stelem_I8: case Code.Stelem_R4: case Code.Stelem_R8: case Code.Stelem_Ref:
+				return false;
+			}
+		}
+		return true;
 	}
 }
