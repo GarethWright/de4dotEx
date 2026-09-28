@@ -67,6 +67,38 @@ nothing.
 
 ---
 
+## [3.10.12-loxyB4A] - 2026-09-28
+
+### Added (from upstream)
+
+- **.NET Reactor: Brotli-compressed resources** (upstream PR #44, open). The resource resolver now tries
+  raw, QuickLZ, deflate and Brotli in turn and accepts the first result dnlib loads as a managed module,
+  instead of trusting a header check. The .NET Framework build gains a `BrotliSharpLib` dependency.
+- **Babel .NET fixes** (upstream PR #43, merged): another double-obfuscation guard, and missing
+  opcodes in the MethodCallInliner emulator.
+
+### Fixed (from upstream)
+
+- **.NET Reactor: key scan stops at the first same-sized array** (upstream PR #45, open). An unrelated
+  byte array of the key's size allocated before the real key broke key recovery; the scan now continues
+  to the first array that can be fully recovered. In this fork it affects the Reactor 3.x key finder;
+  the 4.x resource path already scans past decoy arrays (3.10.1).
+- **.NET Reactor: resource-resolver type removed while still in use** (upstream PR #46, open). If
+  application code still calls resolver methods other than its initializer, the type is kept instead
+  of leaving a dangling reference that dnlib refuses to write.
+
+### Fixed
+
+- **The .NET Framework build failed to compile** since 3.10.6: the dispatch evaluator called
+  `OperatingSystem.IsWindows()`, which only exists on .NET 5+. The .NET 10 build was unaffected.
+
+### Validated
+
+- The same 168 assemblies: all 167 outputs byte-identical to 3.10.11, error lines unchanged. No corpus
+  sample exercises these upstream fixes; they rest on the PR authors' samples. Both the .NET 10 and
+  .NET Framework builds succeed.
+
+---
 ## [3.10.11-loxyB4A] - 2026-09-28
 
 ### Fixed
