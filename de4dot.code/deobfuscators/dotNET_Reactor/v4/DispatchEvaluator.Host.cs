@@ -223,8 +223,10 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		// A key container that is never persisted: the default constructor may create one in the
 		// machine or user store, which is an effect outside this process.
 		static object NewEphemeralRsa() {
+#if !NETFRAMEWORK
 			if (!OperatingSystem.IsWindows())
 				throw new PlatformNotSupportedException();
+#endif
 			return new RSACryptoServiceProvider(new CspParameters { Flags = CspProviderFlags.CreateEphemeralKey });
 		}
 
