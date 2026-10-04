@@ -161,10 +161,15 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			// The header-skip heuristic above counts BinaryReader pop calls in the decrypter. Newer builds hide
 			// those ReadInt32 calls behind proxy wrappers, so it can under-count and mis-read the method count as
 			// the patch count. For the DNR 4.0+ (non-jitter) layout, verify that the parsed header yields a clean
-			// entry walk to end-of-data; if not, search for the header size that does.
-			if ((tmp & 0xFF000000) != 0x06000000 && (!hooksJitter || mode == 1)) {
+			// entry walk to end-of-data; if not, search for the header size that does. The current parse is
+			// judged by the layout its own mode selects: a mis-read header also mis-reads the mode, so gating on
+			// `mode == 1` would skip the re-sync exactly when the jitter is hooked and the header is longer.
+			if ((tmp & 0xFF000000) != 0x06000000) {
 				bool newer45 = IsNewer45Decryption(encryptedResource.Method);
-				if (!IsValidEntryLayout(methodsData, (int)methodsDataReader.Position, patchCount, !newer45)) {
+				bool currentValid = !hooksJitter || mode == 1
+					? IsValidEntryLayout(methodsData, (int)methodsDataReader.Position, patchCount, !newer45)
+					: IsValidJitterEntryLayout(methodsData, (int)methodsDataReader.Position, patchCount);
+				if (!currentValid) {
 					uint origPos = methodsDataReader.Position;
 					int headerInts = FindValidHeaderInts(methodsData, !newer45);
 					if (headerInts >= 0) {

@@ -67,6 +67,44 @@ nothing.
 
 ---
 
+## [3.10.13-loxyB4A] - 2026-10-04
+
+### Fixed
+
+- **Encrypted methods skipped when the jitter is hooked and the header is longer than expected.** The
+  methods-data header re-sync (3.10.1) only ran when the jitter was not hooked or the parsed mode was 1.
+  A header with extra leading ints is mis-read, and so is the mode, so the re-sync was skipped exactly
+  when it was needed; method decryption was abandoned and the run later crashed in the renamer
+  (`Could not find property method`). The current parse is now judged by the layout its own mode
+  selects, and the re-sync runs whenever that does not validate.
+- **VM stack not recognised when the interpreter's fields are declared `object`.** Some builds declare
+  the interpreter's stack and arrays as `object` until de4dot restores field types, so the stack's
+  pushes and pops went uncounted and behaviour-based handler recognition failed. The stack is now
+  identified by the receiver of the push/pop calls, and the interpreter's arrays by being the array
+  operand of an `ldelem`/`stelem`, judged by the field's definition.
+- **Empty VM handlers carrying a type token were all treated as `constrained.`.** Prefixes and casts are
+  both empty handlers. Each one is now classified by how the module's virtualized code uses it: a type
+  token always directly before a `callvirt` is `constrained.`; a type token anywhere else is a cast,
+  emitted as `unbox.any T` (which on a reference type is `castclass T`). Mixed use is left undecided.
+- `ldind` is lowered to the concrete `ldind.X`/`ldobj` from the address type, as `stind` already was.
+
+### Added
+
+- VM handler recognition for `ldsfld`, `stsfld`, `newarr`, `newobj`, `starg`, `ldvirtftn`, `ldind`,
+  `cgt`/`clt` (and unsigned forms), `conv.i`/`conv.u` and the overflow-checked `conv.ovf.i[.un]`/
+  `conv.ovf.u[.un]`, and typed element loads whose element type is a constant in the handler. These are
+  **interim**: they are written per opcode against this VM family and are to be replaced by a general
+  handler inference engine.
+
+### Validated
+
+- A new corpus sample (protected application, jitter-hooked methods, VM-virtualized string decrypter)
+  went from a crash to: methods decrypted, all 33 virtualized methods devirtualized, ~22,000 strings
+  decrypted, 0 errors, valid IL, and a full decompile with no decompiler errors.
+- The other 167 outputs are byte-identical to 3.10.12, including the other VM sample, where no
+  previously mapped handler changed; all 168 pass IL validation.
+
+---
 ## [3.10.12-loxyB4A] - 2026-09-28
 
 ### Added (from upstream)

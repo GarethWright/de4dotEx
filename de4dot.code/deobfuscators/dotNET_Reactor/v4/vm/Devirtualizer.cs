@@ -100,6 +100,8 @@ public class Devirtualizer {
 		var mpr = new HandlerMapper(_vmType, _deobfuscator);
 		var matcher = new PatternMatcher();
 		matcher.MatchAll(mpr);
+		var emptyHandlers = VMMethodLowering.ClassifyEmptyHandlers(
+			Enumerable.Range(0, parser.MethodCount).Select(parser.GetMethod), matcher, _module);
 
 		for (int i = 0; i < parser.MethodCount; i++) {
 			var vmMethod = parser.GetMethod(i);
@@ -131,7 +133,7 @@ public class Devirtualizer {
 				if (!allKnown)
 					continue;
 
-				VMMethodLowering.ConcretizePrefixes(vmMethod, _module);
+				VMMethodLowering.ConcretizePrefixes(vmMethod, _module, emptyHandlers);
 				vmMethod.ResolveTokens(_module);
 				vmMethod.ResolveStrings(parser.Strings, _module);
 				vmMethod.ConcretizeStelem(target);

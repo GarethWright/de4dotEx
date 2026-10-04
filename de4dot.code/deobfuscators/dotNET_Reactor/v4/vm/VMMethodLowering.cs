@@ -50,6 +50,14 @@ internal static class VMMethodLowering {
 				(ins[i].Opcode, ins[i].Operand) = StoreThrough(stored);
 				break;
 			}
+			case Code.Ldind_Ref: {
+				// ldind: the address is on top.
+				int producer = FindProducer(method, target, leaders, i, 0);
+				var loaded = AddressedType(method, target, module, ins[producer])
+					?? throw new Exception($"Unable to determine the type loaded through the address at {i}");
+				(ins[i].Opcode, ins[i].Operand) = LoadThrough(loaded);
+				break;
+			}
 			case Code.Ldelem_Ref: {
 				// ldelem: array, index -> the array is one below the top.
 				int producer = FindProducer(method, target, leaders, i, 1);
@@ -173,23 +181,49 @@ internal static class VMMethodLowering {
 		return type is GenericInstSig { GenericType: ValueTypeSig };
 	}
 
-	// Every prefix in this VM is an empty handler, the same shape as nop, so the handler pattern maps
-	// them all to nop. That is harmless for the prefixes without an operand, but it drops
-	// `constrained. T`, which carries a type token and changes how the following callvirt binds.
-	// An empty-handler instruction with a type token, immediately before a callvirt (the only place
-	// constrained. may appear), is that prefix. Anything else keeps its operand, so the body check
-	// refuses it rather than emitting a nop that lost information.
-	public static void ConcretizePrefixes(VMMethod method, ModuleDefMD module) {
-		var ins = method.Instructions;
-		for (int i = 0; i + 1 < ins.Count; i++) {
-			if (ins[i].Opcode!.Code != Code.Nop || !(ins[i].Operand is int token))
+	// The VM implements prefixes and casts as empty handlers - the same shape as `nop` - so they are all
+	// mapped to nop, and what each one really is shows in how the module's virtualized code uses it. A
+	// handler whose every use carries a type token directly before a callvirt is `constrained.`. One that
+	// carries a type token anywhere else is a cast: values in the VM are boxed objects already, so the
+	// cast has nothing to do at run time. That is `unbox.any T`, which on a reference type is exactly
+	// `castclass T`. Handlers used without an operand are left as nop; any mixed usage is left
+	// undecided, and the methods using it fail the body check instead of being guessed at.
+	public static Dictionary<int, OpCode> ClassifyEmptyHandlers(IEnumerable<VMMethod> methods, PatternMatcher matcher, ModuleDefMD module) {
+		var typed = new Dictionary<int, bool>();	// handler -> every typed use precedes a callvirt
+		var untyped = new HashSet<int>();
+		foreach (var method in methods) {
+			var ins = method.Instructions;
+			for (int i = 0; i < ins.Count; i++) {
+				if (matcher.GetOpcode(ins[i].VirtualOpcode)?.Opcode.Code != Code.Nop)
+					continue;
+				int handler = ins[i].VirtualOpcode;
+				if (ins[i].Operand is not int token || (uint)token >> 24 is not (0x01 or 0x02 or 0x1B) ||
+				    module.ResolveToken(token) is not ITypeDefOrRef) {
+					if (ins[i].Operand != null)
+						untyped.Add(handler);
+					continue;
+				}
+				bool beforeCallvirt = i + 1 < ins.Count && matcher.GetOpcode(ins[i + 1].VirtualOpcode)?.Opcode.Code == Code.Callvirt;
+				typed[handler] = (!typed.TryGetValue(handler, out var all) || all) && beforeCallvirt;
+			}
+		}
+		var result = new Dictionary<int, OpCode>();
+		foreach (var entry in typed) {
+			if (untyped.Contains(entry.Key))
 				continue;
-			int table = (int)((uint)token >> 24);
-			if (table is not (0x01 or 0x02 or 0x1B) || ins[i + 1].Opcode?.Code != Code.Callvirt)
+			result[entry.Key] = entry.Value ? OpCodes.Constrained : OpCodes.Unbox_Any;
+			Logger.v($"DRVM: empty handler {entry.Key} carries type tokens -> {result[entry.Key]}");
+		}
+		return result;
+	}
+
+	public static void ConcretizePrefixes(VMMethod method, ModuleDefMD module, Dictionary<int, OpCode> emptyHandlers) {
+		foreach (var ins in method.Instructions) {
+			if (ins.Opcode!.Code != Code.Nop || !(ins.Operand is int token) || !emptyHandlers.TryGetValue(ins.VirtualOpcode, out var opcode))
 				continue;
 			if (module.ResolveToken(token) is ITypeDefOrRef type) {
-				ins[i].Opcode = OpCodes.Constrained;
-				ins[i].Operand = type;
+				ins.Opcode = opcode;
+				ins.Operand = type;
 			}
 		}
 	}
@@ -389,6 +423,41 @@ internal static class VMMethodLowering {
 				: (OpCodes.Stind_Ref, null);
 		default:
 			throw new Exception($"No indirect store for {type}");
+		}
+	}
+
+	static (OpCode, object?) LoadThrough(TypeSig type) {
+		type = type.RemovePinnedAndModifiers();
+		switch (type.ElementType) {
+		case ElementType.Boolean:
+		case ElementType.U1: return (OpCodes.Ldind_U1, null);
+		case ElementType.I1: return (OpCodes.Ldind_I1, null);
+		case ElementType.Char:
+		case ElementType.U2: return (OpCodes.Ldind_U2, null);
+		case ElementType.I2: return (OpCodes.Ldind_I2, null);
+		case ElementType.I4: return (OpCodes.Ldind_I4, null);
+		case ElementType.U4: return (OpCodes.Ldind_U4, null);
+		case ElementType.I8:
+		case ElementType.U8: return (OpCodes.Ldind_I8, null);
+		case ElementType.R4: return (OpCodes.Ldind_R4, null);
+		case ElementType.R8: return (OpCodes.Ldind_R8, null);
+		case ElementType.I:
+		case ElementType.U:
+		case ElementType.Ptr:
+		case ElementType.FnPtr: return (OpCodes.Ldind_I, null);
+		case ElementType.Class:
+		case ElementType.Object:
+		case ElementType.String:
+		case ElementType.SZArray:
+		case ElementType.Array: return (OpCodes.Ldind_Ref, null);
+		case ElementType.ValueType:
+			return (OpCodes.Ldobj, type.ToTypeDefOrRef());
+		case ElementType.GenericInst:
+			return ((GenericInstSig)type).GenericType is ValueTypeSig
+				? (OpCodes.Ldobj, type.ToTypeDefOrRef())
+				: (OpCodes.Ldind_Ref, null);
+		default:
+			throw new Exception($"No indirect load for {type}");
 		}
 	}
 

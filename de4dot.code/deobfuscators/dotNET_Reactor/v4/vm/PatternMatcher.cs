@@ -74,6 +74,7 @@ internal class PatternMatcher
 			numMatched++;
 		}
 		numMatched += MatchAddressOfLocalOrArgument(mapper);
+		numMatched += MatchTypedElementLoads(mapper);
 		Logger.v($"Matched opcodes: {numMatched}");
 		if (!Logger.Instance.IgnoresEvent(LoggerEvent.VeryVerbose)) {
 			foreach (var entry in mapper.Handlers)
@@ -105,9 +106,7 @@ internal class PatternMatcher
 			if (holder == null)
 				continue;
 			var arrays = new HashSet<FieldDef>(holder.Methods.Where(m => m.HasBody)
-			    .SelectMany(m => m.Body.Instructions)
-			    .Where(i => i.OpCode.Code == Code.Ldfld && i.Operand is IField f && f.FieldSig?.Type.IsSZArray == true)
-			    .Select(i => ((IField)i.Operand).ResolveFieldDef()).Where(f => f != null)!);
+			    .SelectMany(m => ArrayFieldsLoaded(m.Body.Instructions))!);
 			bool refersToLocals = arrays.Contains(localsArray);
 			bool refersToArgs = arrays.Contains(argsArray);
 			if (refersToLocals == refersToArgs)
@@ -120,18 +119,83 @@ internal class PatternMatcher
 		return matched;
 	}
 
+	// Typed element loads (`ldelem.u1` and friends) whose element type is a constant in the handler: pop
+	// the index and the array, Array.GetValue, and wrap the result as `typeof(T)`, with T loaded from a
+	// metadata token through a token helper and Type.GetTypeFromHandle. The token is resolved in the
+	// module the helper belongs to; only primitive and reference element types are mapped, since ldelem
+	// of a value type would need an operand the handler does not read.
+	int MatchTypedElementLoads(HandlerMapper mapper) {
+		int matched = 0;
+		foreach (var entry in mapper.Handlers) {
+			if (_opcodes.ContainsKey(entry.Key))
+				continue;
+			var instrs = entry.Value.Instructions;
+			if (HandlerFacts.ReadsOperand(instrs) || HandlerFacts.Pops(instrs) != 2 || HandlerFacts.Pushes(instrs) != 1 ||
+			    !HandlerFacts.Calls(instrs, "System.Array", "GetValue") ||
+			    HandlerFacts.Calls(instrs, "System.Array", "SetValue") ||
+			    HandlerFacts.Calls(instrs, "System.Type", "GetElementType"))
+				continue;
+			TypeSig? element = null;
+			int types = 0;
+			for (int i = 0; i + 2 < instrs.Count; i++) {
+				if (!instrs[i].IsLdcI4() || instrs[i + 1].OpCode.Code != Code.Call || instrs[i + 1].Operand is not MethodDef helper ||
+				    helper.MethodSig?.RetType.FullName != "System.RuntimeTypeHandle" ||
+				    !(instrs[i + 2].Operand is IMethod g && g.FullName == "System.Type System.Type::GetTypeFromHandle(System.RuntimeTypeHandle)"))
+					continue;
+				types++;
+				element = (helper.Module.ResolveToken(instrs[i].GetLdcI4Value()) as ITypeDefOrRef)?.ToTypeSig();
+			}
+			if (types != 1 || element == null)
+				continue;
+			OpCode? opcode = element.RemovePinnedAndModifiers().ElementType switch {
+				ElementType.Boolean or ElementType.U1 => OpCodes.Ldelem_U1,
+				ElementType.I1 => OpCodes.Ldelem_I1,
+				ElementType.Char or ElementType.U2 => OpCodes.Ldelem_U2,
+				ElementType.I2 => OpCodes.Ldelem_I2,
+				ElementType.I4 => OpCodes.Ldelem_I4,
+				ElementType.U4 => OpCodes.Ldelem_U4,
+				ElementType.I8 or ElementType.U8 => OpCodes.Ldelem_I8,
+				ElementType.R4 => OpCodes.Ldelem_R4,
+				ElementType.R8 => OpCodes.Ldelem_R8,
+				ElementType.I or ElementType.U => OpCodes.Ldelem_I,
+				ElementType.Object or ElementType.String or ElementType.Class => OpCodes.Ldelem_Ref,
+				_ => null,
+			};
+			if (opcode == null)
+				continue;
+			Logger.v($"Opcode match: {entry.Key} -> {opcode}");
+			_opcodes[entry.Key] = new TypedElementLoad(opcode);
+			matched++;
+		}
+		return matched;
+	}
+
 	// The interpreter array that the handler mapped to `opcode` indexes with its operand.
 	FieldDef? ArrayReadBy(HandlerMapper mapper, Code opcode) {
 		foreach (var entry in mapper.Handlers) {
 			if (!_opcodes.TryGetValue(entry.Key, out var pattern) || pattern.Opcode.Code != opcode)
 				continue;
-			var field = entry.Value.Instructions
-			    .Where(i => i.OpCode.Code == Code.Ldfld && i.Operand is IField f && f.FieldSig?.Type.IsSZArray == true)
-			    .Select(i => ((IField)i.Operand).ResolveFieldDef()).FirstOrDefault();
+			var field = ArrayFieldsLoaded(entry.Value.Instructions).FirstOrDefault();
 			if (field != null)
 				return field;
 		}
 		return null;
+	}
+
+	// The array fields the instructions index: the field loaded as the array operand of an ldelem or
+	// stelem. Judged by the field's definition, which is an array - or `object`, as the interpreter's
+	// arrays are declared until de4dot restores field types.
+	static IEnumerable<FieldDef> ArrayFieldsLoaded(IList<Instruction> instrs) {
+		for (int i = 0; i < instrs.Count; i++) {
+			if (!instrs[i].OpCode.Name.StartsWith("ldelem") && !instrs[i].OpCode.Name.StartsWith("stelem"))
+				continue;
+			if (HandlerFacts.FirstOperandProducer(instrs, i) is not { OpCode.Code: Code.Ldfld, Operand: IField f } ||
+			    f.ResolveFieldDef() is not { } def)
+				continue;
+			var type = def.FieldSig?.Type;
+			if (type?.IsSZArray == true || type?.ElementType == ElementType.Object)
+				yield return def;
+		}
 	}
 
 	public static bool Match(IPattern pattern, IList<Instruction> instructions) {

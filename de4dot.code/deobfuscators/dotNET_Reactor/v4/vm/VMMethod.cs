@@ -59,6 +59,7 @@ internal class VMMethod {
 				case Code.Ldobj:
 				case Code.Initobj:
 				case Code.Ldftn:
+				case Code.Ldvirtftn:
 					if (ins.Operand is not int token)
 						throw new Exception($"Operation mapped to {ins.Opcode} has unexpected operand {ins.Operand}");
 					ins.Operand = module.ResolveToken(token);
