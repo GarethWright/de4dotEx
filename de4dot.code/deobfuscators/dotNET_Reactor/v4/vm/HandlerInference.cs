@@ -34,6 +34,7 @@ internal sealed class HandlerDecision {
 	public string? Problem;
 	public readonly List<OpCode> Candidates = new();
 	public readonly List<string> Notes = new();
+	public bool ByShape;	// candidates from stack shape and operand type alone, no rule
 
 	public override string ToString() =>
 		(Opcode?.Name ?? "UNRESOLVED") + (Source.Length > 0 ? $" [{Source}]" : "") + (Problem != null ? $" PROBLEM: {Problem}" : "");
@@ -106,6 +107,14 @@ internal static class HandlerInference {
 		Rule(OpCodes.Ldlen, none && e.Pop == 1 && e.Push == 1 && e.Calls("System.Array::get_Length"));
 		Rule(OpCodes.Ckfinite, none && e.Peek == 1 && e.Calls("System.Double::IsNaN") && e.Calls("System.Double::IsInfinity"));
 		Rule(OpCodes.Localloc, none && e.Pop == 1 && e.Push == 1 && e.Calls("System.Runtime.InteropServices.Marshal::AllocHGlobal"));
+		// The block operations hand their three operands to a routine typed as the CIL operands are:
+		// cpblk(destination address, source address, uint32 size), initblk(address, uint8 value, size).
+		static bool Address(ElementType t) => t is ElementType.I or ElementType.U or ElementType.Ptr;
+		static bool Size(ElementType t) => t is ElementType.U4 or ElementType.I4;
+		var block = e.BlockCall is { Count: 3 } bc ? bc : null;
+		Rule(OpCodes.Cpblk, none && e.Pop == 3 && e.Push == 0 && block != null && Address(block[0]) && Address(block[1]) && Size(block[2]));
+		Rule(OpCodes.Initblk, none && e.Pop == 3 && e.Push == 0 && block != null && Address(block[0]) &&
+		                      block[1] is ElementType.U1 or ElementType.I1 && Size(block[2]));
 
 		// Arithmetic, bitwise and comparison operations: the primitive operation the value helper
 		// performs on the integer values.
@@ -180,7 +189,13 @@ internal static class HandlerInference {
 		                  !e.Throws && e.Pop == 1 && e.Push == 1);
 		Rule(OpCodes.Initobj, type && creates && e.PopsHolderTest && e.Pop == 1 && e.Push == 0);
 		Rule(OpCodes.Stobj, type && e.Calls("System.Type::get_IsValueType") && e.PopsHolderTest && e.Pop == 2 && e.Push == 0);
-		Rule(OpCodes.Ldobj, type && e.PopsHolderTest && !creates && e.Pop == 1 && e.Push == 1);
+		// ldobj loads through an address (the popped value must be a reference); a null value type loads as
+		// its default instance.
+		Rule(OpCodes.Ldobj, type && e.PopsHolderTest && !assignable && e.Pop == 1 && e.Push == 1);
+		// unbox.any takes an object and yields it as the operand type: no reference, no instance created,
+		// no type test (that is castclass).
+		Rule(OpCodes.Unbox_Any, type && e.UnwrapsAsOperandType && !e.PopsHolderTest && !creates && !assignable && !e.Throws &&
+		                        e.Pop == 1 && e.Push == 1);
 		Rule(OpCodes.Ldelem, type && getValue && e.Pop == 2 && e.Push == 1);
 		Rule(OpCodes.Stelem, type && setValue && e.Pop == 3 && e.Push == 0);
 		Rule(OpCodes.Ldelema, type && !getValue && !setValue && e.Pop == 2 && e.Push == 1);
@@ -295,6 +310,15 @@ internal static class HandlerInference {
 		ElementType.Object or ElementType.String or ElementType.Class => OpCodes.Ldelem_Ref,
 		_ => null,
 	};
+
+	// When no rule fits: every CIL opcode whose stack behaviour and operand type agree with the handler.
+	// This says nothing about what the opcode computes, so a candidate is only taken when it is the one
+	// that builds valid bodies wherever the handler is used, and the decision is reported as unverified.
+	public static List<OpCode> ShapeCandidates(HandlerEffect e) =>
+		OpCodes.OneByteOpCodes.Concat(OpCodes.TwoByteOpCodes)
+		       .Where(op => op.Code != Code.UNKNOWN1 && op.Code != Code.UNKNOWN2 && op.OpCodeType is not (OpCodeType.Macro or OpCodeType.Prefix or OpCodeType.Nternal) &&
+		                    op.Code != Code.Nop && ShapeAgrees(op, e, false))
+		       .Distinct().ToList();
 
 	// The candidate must have the stack behaviour and operand type the CIL specification gives it.
 	static bool ShapeAgrees(OpCode op, HandlerEffect e, bool folded) {

@@ -122,9 +122,24 @@ public class Devirtualizer {
 		var usage = CollectUsage(mapper, vmMethods, targets, decisions);
 
 		// A handler that several opcodes fit is settled by the code that uses it: the candidate with which
-		// every method using it builds a valid body, if exactly one does.
-		foreach (var entry in decisions.Where(d => d.Value.Opcode == null && d.Value.Candidates.Count > 1 && usage[d.Key].Count > 0).ToList())
+		// every method using it builds a valid body, if exactly one does. A handler that no rule fits gets
+		// the opcodes of its stack shape and operand type as candidates, settled the same way.
+		foreach (var entry in decisions.Where(d => d.Value.Opcode == null && d.Value.Candidates.Count == 0 && usage[d.Key].Count > 0)) {
+			entry.Value.Candidates.AddRange(HandlerInference.ShapeCandidates(effects[entry.Key]));
+			entry.Value.Notes.Add($"no rule fits; {entry.Value.Candidates.Count} opcode(s) fit its stack shape and operand type");
+			entry.Value.ByShape = true;
+		}
+		foreach (var entry in decisions.Where(d => d.Value.Opcode == null && (d.Value.Candidates.Count > 1 || d.Value.ByShape && d.Value.Candidates.Count == 1) && usage[d.Key].Count > 0).ToList())
 			Disambiguate(entry.Key, entry.Value, parser, vmMethods, targets, decisions);
+		foreach (var entry in decisions.Where(d => d.Value.ByShape)) {
+			if (entry.Value.Opcode != null) {
+				entry.Value.Source = "stack shape, settled by usage (semantics not verified)";
+				Logger.w("DRVM: VM opcode {0} has no matching rule; mapped to {1} by stack shape and usage alone (see the VM report)",
+				         entry.Key, entry.Value.Opcode.Name);
+			}
+			else if (entry.Value.Candidates.Count == 1 && usage[entry.Key].Count > 0)
+				entry.Value.Notes.Add("the only opcode of its shape, but not taken without a rule or a usage test that confirms it");
+		}
 
 		var emptyHandlers = VMMethodLowering.ClassifyEmptyHandlers(vmMethods, op => decisions[op].Opcode, _module);
 		WriteReport(model, context, mapper, effects, decisions, usage, vmMethods.Count, outputFile, alwaysReport);
@@ -185,7 +200,10 @@ public class Devirtualizer {
 		foreach (var candidate in decision.Candidates) {
 			OpCode Map(int op) => op == handler ? candidate : decisions[op].Opcode;
 			var empty = VMMethodLowering.ClassifyEmptyHandlers(vmMethods, Map, _module);
-			var failures = users.Select(i => Build(parser.GetMethod(i), targets[i], parser, Map, empty, out _)).Where(p => p != null).ToList();
+			// A candidate must build every using method, and the result must also type-check: candidates
+			// of the same stack shape differ in the types they take and produce.
+			var failures = users.Select(i => Build(parser.GetMethod(i), targets[i], parser, Map, empty, out var b) ?? TypeFlowCheck.Check(b, targets[i]))
+			                    .Where(p => p != null).ToList();
 			decision.Notes.Add($"candidate {candidate.Name}: " + (failures.Count == 0 ? $"valid in all {users.Count} method(s)" : $"invalid ({failures[0]})"));
 			if (failures.Count == 0)
 				valid.Add(candidate);

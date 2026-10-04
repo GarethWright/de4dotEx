@@ -140,6 +140,8 @@ internal sealed class HandlerEffect {
 	public bool? NonVirtualCall;					// calls the interpreter's invoke routine: true = `call`
 	public bool Dereferences;						// unwraps a popped reference (`ldnull; callvirt object M(Type)`)
 	public bool StoresThrough;						// stores the top value through the one below (a VM method on it)
+	public List<ElementType>? BlockCall;				// parameter types of a three-argument routine fed by the popped values
+	public bool UnwrapsAsOperandType;				// unwraps a popped value as the type its operand names
 	public bool FieldReference;						// builds the VM's reference to a field (`newobj R(FieldInfo, object)`)
 	public bool Unwraps;							// unwraps a VM value to its object (`ldnull; callvirt object M(Type)`)
 	public bool NativeResult;						// the result helper builds the VM's native integer (sized by IntPtr.Size)
@@ -171,6 +173,8 @@ internal sealed class HandlerEffect {
 		if (StoresThrough) parts.Add("stores-through");
 		if (Unwraps) parts.Add("unwraps");
 		if (FieldReference) parts.Add("field-reference");
+		if (BlockCall != null) parts.Add("block-call(" + string.Join(",", BlockCall) + ")");
+		if (UnwrapsAsOperandType) parts.Add("unwraps-as-operand-type");
 		if (NativeResult) parts.Add("native-result");
 		if (HolderArrays.Count > 0) parts.Add("holder-of=" + string.Join(",", HolderArrays.Select(f => f.Name)));
 		if (ResultHelper != null) parts.Add($"helper={ResultHelper.Name}");
@@ -320,6 +324,17 @@ internal static class HandlerAnalysis {
 			if (ins.OpCode.Code == Code.Newobj && ins.Operand is IMethod fr && fr.MethodSig is { Params.Count: 2 } fs &&
 			    fs.Params[0].FullName == "System.Reflection.FieldInfo" && fs.Params[1].ElementType == ElementType.Object)
 				effect.FieldReference = true;
+			// a three-argument routine whose parameters carry the popped values (a block operation)
+			if (ins.OpCode.Code is Code.Call or Code.Callvirt && ins.Operand is IMethod block && block.MethodSig is { Params.Count: 3 } bs &&
+			    !(block.DeclaringType?.FullName ?? "").StartsWith("System.") && pops.Count >= 3)
+				effect.BlockCall = bs.Params.Select(p => p.RemovePinnedAndModifiers().ElementType).ToList();
+			// unwrap as the operand's type: `callvirt object M(Type)` given the resolved type
+			if (ins.OpCode.Code == Code.Callvirt && ins.Operand is IMethod typed && typed.MethodSig is { Params.Count: 1 } ts &&
+			    ts.Params[0].FullName == "System.Type" && ts.RetType.ElementType == ElementType.Object && i > 0 && instrs[i - 1].IsLdloc() &&
+			    instrs[i - 1].GetLocal(null) is { } typeLocal &&
+			    instrs.Any(s => s.IsStloc() && s.GetLocal(null)?.Index == typeLocal.Index && ProducerOf(instrs, instrs.IndexOf(s), 1) is int rt && rt >= 0 &&
+			                    instrs[rt].Operand is IMethod resolve && resolve.Name == "ResolveType"))
+				effect.UnwrapsAsOperandType = true;
 			// a reference to a slot: `newobj Holder(int32 operand, interpreter)`; which arrays its methods index
 			if (ins.OpCode.Code == Code.Newobj && ins.Operand is IMethod hctor && hctor.MethodSig is { Params.Count: 2 } hs &&
 			    hs.Params[0].ElementType == ElementType.I4 && hs.Params[1].ToTypeDefOrRef()?.ResolveTypeDef() == model.Interpreter &&
@@ -595,7 +610,8 @@ internal static class HandlerAnalysis {
 	static void FindConstantTypes(IList<Instruction> instrs, HandlerEffect effect) {
 		for (int i = 0; i + 1 < instrs.Count; i++) {
 			if (instrs[i].OpCode.Code == Code.Ldtoken && instrs[i].Operand is ITypeDefOrRef plain &&
-			    instrs[i + 1].Operand is IMethod gt && gt.FullName == "System.Type System.Type::GetTypeFromHandle(System.RuntimeTypeHandle)")
+			    instrs[i + 1].Operand is IMethod gt && gt.FullName == "System.Type System.Type::GetTypeFromHandle(System.RuntimeTypeHandle)" &&
+			    !(i + 2 < instrs.Count && instrs[i + 2].Operand is IMethod module && module.Name == "get_Module"))
 				effect.ConstantTypes.Add(plain.ToTypeSig());
 		}
 		for (int i = 0; i + 2 < instrs.Count; i++) {
@@ -630,6 +646,23 @@ internal static class HandlerAnalysis {
 			                                   IsVmHelper(model, m) && m.MethodSig?.RetType.ElementType == ElementType.Boolean &&
 			                                   m.MethodSig.Params.Count == 1)
 			                       .Select(i => (IMethod)i.Operand).Distinct(MethodEqualityComparer.CompareDeclaringTypes).ToList();
+			// With several: cgt.un on object references is `!=` (CIL's idiom for a null test), so a cgt.un
+			// handler tests numbers with an unsigned greater-than helper and references with an inequality
+			// helper. The comparison is then the former.
+			if (predicates.Count > 1) {
+				List<PrimitiveOp> Relations(IMethod m) {
+					var prim = new List<PrimitiveOp>();
+					foreach (var impl in Implementations(m))
+						CollectPrimitive(impl, prim);
+					return prim.Where(p => p.ThisFirst != null && p.Type is ElementType.I4 or ElementType.U4 or ElementType.I8 or ElementType.U8).ToList();
+				}
+				var inequality = predicates.Where(m => Relations(m) is { Count: > 0 } r && r.All(p => p.Op == Code.Ceq && p.Negated)).ToList();
+				var unsignedGreater = predicates.Where(m => Relations(m) is { Count: > 0 } r && r.All(p => p.Op == Code.Cgt_Un && !p.Negated)).ToList();
+				if (predicates.Count == 2 && inequality.Count == 1 && unsignedGreater.Count == 1)
+					predicates = unsignedGreater;
+				else
+					effect.Notes.Add("several boolean value helpers, so no single result helper: " + string.Join(", ", predicates.Select(m => m.FullName)));
+			}
 			if (predicates.Count == 1 && !instrs.Any(i => i.Operand is IField f && f.ResolveFieldDef() == model.InstructionPointer))
 				helper = predicates[0];
 		}

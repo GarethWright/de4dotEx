@@ -67,6 +67,44 @@ nothing.
 
 ---
 
+## [3.10.15-loxyB4A] - 2026-10-04
+
+### Added
+
+- **Handlers with no matching rule are resolved by stack shape and typed usage.** In 3.10.14 a handler
+  that no rule fitted was simply reported. Now its candidates are every CIL opcode whose stack behaviour
+  and operand type fit it, and each is tried in every method that uses the handler. A candidate is
+  taken only if it is the one whose bodies are valid *and type-check* everywhere; the decision is
+  logged as a warning and marked in the report as semantically unverified. Anything that leaves more
+  than one candidate standing stays unresolved and reported.
+- **A coarse type-flow check** (TypeFlowCheck) for those trials: the evaluation stack is tracked as CIL's
+  stack categories (int32, int64, native int, float, object reference, managed pointer) and every
+  instruction, call, field or local store and return must receive what it accepts. It compares
+  categories only, never class hierarchies; on all 59 methods devirtualized from the two VM samples it
+  reports nothing.
+- Rules for `cpblk` and `initblk` (a routine typed as their CIL operands: two addresses and a size, or
+  an address, a byte and a size), `ldobj` (the popped value must be a reference), and `unbox.any`
+  (unwraps a popped object as the operand's type, without a reference, an instance or a type test).
+
+### Fixed
+
+- `cgt.un` was not inferred. Its handler tests references with an inequality helper and numbers with
+  an unsigned greater-than helper, because `cgt.un` on object references is CIL's `!=`; the analysis
+  stopped at two candidate helpers. That pairing now identifies `cgt.un`.
+- A `typeof(X).Module` built with a plain `ldtoken` was read as a type constant.
+
+### Validated
+
+- With the rule for an opcode withheld, one at a time, for 20 opcodes the virtualized code uses
+  (17 actually used by a handler): 8 are recovered correctly by shape and typed usage alone (`ldstr`,
+  `stfld`, `stsfld`, `newarr`, `newobj`, `ldc.i4`, `dup`, `pop`), 9 stay unresolved and are reported
+  (where more than one opcode stays type-consistent, e.g. `add`/`sub`), and none is mapped wrongly.
+- Unresolved handlers per build go from 16 to 11: 7 throw-only stubs and 4 with no single CIL meaning
+  (a lock-guarded dictionary pair, an untyped dereference, and a fused compare-and-branch); none is used
+  by either sample.
+- The same 168 assemblies: outputs byte-identical to 3.10.14 and IL-valid; both builds succeed.
+
+---
 ## [3.10.14-loxyB4A] - 2026-10-04
 
 ### Changed

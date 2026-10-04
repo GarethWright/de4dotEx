@@ -119,7 +119,7 @@ namespace de4dot.cui {
 				Logger.n("");
 				var asm = Assembly.GetExecutingAssembly();
 				var infoVer = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-				// InformationalVersion carries the "3.10.14-loxyB4A" tag; strip any "+<sourcerevision>" suffix.
+				// InformationalVersion carries the "3.10.15-loxyB4A" tag; strip any "+<sourcerevision>" suffix.
 				var verStr = string.IsNullOrEmpty(infoVer) ? asm.GetName().Version?.ToString() : infoVer.Split('+')[0];
 				Logger.n("de4dotEx v{0}", verStr);
 				Logger.n("  .NET Reactor: VM devirtualization (handler behaviour inference, VM report),");
