@@ -47,6 +47,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		BoolOption devirtualize;
 		BoolOption foldOpaquePredicates;
 		BoolOption unflattenStateMachines;
+		BoolOption vmReport;
 
 		public DeobfuscatorInfo()
 			: base(DEFAULT_REGEX) {
@@ -63,6 +64,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			devirtualize = new BoolOption(null, MakeArgName("devirtualize"), "Devirtualize methods", true);
 			foldOpaquePredicates = new BoolOption(null, MakeArgName("fold-predicates"), "Fold constant opaque predicates (DNR anti-tamper field null-checks)", true);
 			unflattenStateMachines = new BoolOption(null, MakeArgName("unflatten"), "Unflatten accumulator-driven state-machine control flow", true);
+			vmReport = new BoolOption(null, MakeArgName("vm-report"), "Always write the VM handler report (<output>.drvm.txt), not only when a handler is unresolved", false);
 		}
 
 		public override string Name => THE_NAME;
@@ -84,6 +86,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				Devirtualize = devirtualize.Get(),
 				FoldOpaquePredicates = foldOpaquePredicates.Get(),
 				UnflattenStateMachines = unflattenStateMachines.Get(),
+				VmReport = vmReport.Get(),
 			});
 
 		protected override IEnumerable<Option> GetOptionsInternal() =>
@@ -101,6 +104,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				devirtualize,
 				foldOpaquePredicates,
 				unflattenStateMachines,
+				vmReport,
 			};
 	}
 
@@ -148,6 +152,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			public bool Devirtualize { get; set; }
 			public bool FoldOpaquePredicates { get; set; }
 			public bool UnflattenStateMachines { get; set; }
+			public bool VmReport { get; set; }
 		}
 
 		public override string Type => DeobfuscatorInfo.THE_TYPE;
@@ -550,7 +555,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			proxyCallFixer.DeobfuscateAll();
 
 			if (devirtualizer.Detected && options.Devirtualize)
-				devirtualizer.Devirtualize();
+				devirtualizer.Devirtualize((DeobfuscatedFile as IObfuscatedFile)?.NewFilename, options.VmReport);
 
 			// Inlines '<Module>{7212c6df-0f39-43d5-b7b8-3f24c0ebccff}'::m_1b8cd98d5e234215af7340e19a570660 references.
 			var cflowInliner = new CflowConstantsInliner(module, DeobfuscatedFile);

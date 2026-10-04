@@ -67,6 +67,67 @@ nothing.
 
 ---
 
+## [3.10.14-loxyB4A] - 2026-10-04
+
+### Changed
+
+- **VM opcodes are inferred from what each handler does, instead of matched against a catalogue of
+  handler shapes.** Upstream recognises a handler by its exact instruction sequence, and earlier releases
+  of this fork added per-opcode semantic patterns written against the samples at hand; both fail on the
+  next build that arranges its handlers differently. The VM's structure is now worked out from the
+  handlers themselves - the operand field, the evaluation stack and which of its methods push, pop, peek
+  or count (by whether they change its state), and the instruction pointer - and each handler is
+  described by its behaviour:
+  - its stack effect on every path that completes (error paths excluded),
+  - its operand's type and everything the operand flows into: a field, method, type or string token, a
+    constant, the instruction pointer, a local or argument slot, a reference to a slot, a switch table,
+  - the framework operations it performs and whether a reflection target is null (static),
+  - the helper that produces its result and the primitive operation that helper performs on the values'
+    own fields (`!clt` on two int32s is `bge`; `add.ovf.un` on uint32s is `add.ovf.un`), with operand
+    order, negation and the branch polarity taken into account,
+  - flag writes, a non-virtual versus virtual invoke, null pushes, thrown values and references.
+
+  One rule per CIL opcode then states what any implementation of that opcode must do, from the opcode's
+  CIL semantics, and every candidate must also agree with the stack behaviour and operand type dnlib gives
+  the opcode. Nothing refers to a particular build. The per-opcode semantic patterns added in 3.10.9 and
+  3.10.13 are removed. Upstream's instruction-sequence patterns stay as a second opinion: where both
+  answer they must agree (a disagreement leaves the handler unresolved and is reported), and a pattern
+  that inference cannot confirm is used but reported as unverified.
+
+### Added
+
+- **Usage-based disambiguation.** A handler that several opcodes fit is tried with each candidate in
+  every method that uses it, and the one candidate that builds valid bodies everywhere is taken.
+- **The VM report** (`<output>.drvm.txt`). Written when a VM opcode used by virtualized code cannot be
+  resolved (or always, with `--dr4-vm-report`), and the affected methods are left virtualized. For each
+  handler: the decision and its source, the inferred behaviour, candidates and why they were rejected,
+  how often and where the virtualized code uses it with instruction contexts (tokens shown as the
+  members they name), the handler's IL and its result helper's implementations - enough to add the
+  missing rule without re-running the sample.
+
+### Validated
+
+- Both VM samples (two different builds of this VM): inference agrees with every mapping the
+  instruction patterns produce (137 handlers each) with no conflicts, and resolves 23 more per build that
+  no pattern covers. With the instruction patterns switched off entirely, inference alone reproduces both
+  outputs byte-for-byte.
+- With one rule withheld to simulate an unknown opcode, the run warns, leaves the affected methods
+  virtualized and writes the report; with an extra wrong candidate injected, usage-based disambiguation
+  rejects it (inconsistent evaluation stack) and settles the right one.
+- The same 168 assemblies: all outputs byte-identical to 3.10.13 and IL-valid; error lines unchanged.
+  The .NET 10 and .NET Framework builds both succeed.
+
+### Known gaps
+
+- Two builds of one VM family are what the rules have been checked against. A different VM design (no
+  value classes with helpers, say) would show up as unresolved handlers in the report rather than as
+  wrong code, and would need rules extended from it.
+- 16 handlers per build are unresolved; none is used by the virtualized code of either sample. Seven
+  only throw (stubs for opcodes the VM does not support); the others - three-operand stores through
+  references, type-token handlers that neither box nor test, a two-operand handler writing the
+  instruction pointer - have no rule yet and would be reported if a sample used them.
+
+---
 ## [3.10.13-loxyB4A] - 2026-10-04
 
 ### Fixed

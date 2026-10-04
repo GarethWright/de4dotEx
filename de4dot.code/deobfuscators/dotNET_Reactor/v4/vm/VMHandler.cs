@@ -30,10 +30,28 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4.vm;
 internal readonly struct VMHandler {
 	public IList<Instruction> Instructions { get; }
 
-	public VMHandler(IList<Instruction> instructions) => Instructions = instructions;
+	// The same instructions as basic blocks with their successors, entry block first, for analyses that
+	// need to follow paths (HandlerAnalysis). Empty when the handler was built without them.
+	public IReadOnlyList<HandlerBlock> Blocks { get; }
+
+	public VMHandler(IList<Instruction> instructions) : this(instructions, new List<HandlerBlock>()) { }
+
+	public VMHandler(IList<Instruction> instructions, IReadOnlyList<HandlerBlock> blocks) {
+		Instructions = instructions;
+		Blocks = blocks;
+	}
 
 	public override string ToString() =>
 		Instructions.Count > 0
 			? "public override IList<OpCode> Pattern => new List<OpCode>\n{\n" + string.Join(",\n", Instructions.Select(x => $"OpCodes.{x.OpCode.Code}")) + "\n};"
 			: "None";
+}
+
+internal sealed class HandlerBlock {
+	public List<Instruction> Instructions { get; } = new();
+	// Index of the block reached by falling through (for a conditional branch: when it is not taken),
+	// and of the blocks reached by branching (for a conditional branch: the one taken), -1 if outside.
+	public int FallThrough { get; set; } = -1;
+	public List<int> Targets { get; } = new();
+	public IEnumerable<int> Successors => (FallThrough >= 0 ? new[] { FallThrough } : new int[0]).Concat(Targets.Where(t => t >= 0));
 }

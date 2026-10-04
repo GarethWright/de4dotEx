@@ -128,14 +128,24 @@ internal class HandlerMapper {
 			var targetBlock = allBlocks.First(b => b.Instructions.Count > 0 && b.FirstInstr.Instruction == target);
 			//Console.WriteLine("--- case " + (c) + " ---");
 			var list = new List<Instruction>();
-			foreach (var block in Reachable(targetBlock)) {
-				/*Console.WriteLine("{");
-				foreach (var ins in block.Instructions) Console.WriteLine(ins);
-				Console.WriteLine("}");*/
-				list.AddRange(block.Instructions.Select(i => i.Instruction).Where(i => !neutralised.Contains(i)));
+			var reachable = Reachable(targetBlock);
+			var graph = new List<HandlerBlock>();
+			foreach (var block in reachable) {
+				var instrs = block.Instructions.Select(i => i.Instruction).Where(i => !neutralised.Contains(i)).ToList();
+				list.AddRange(instrs);
+				var node = new HandlerBlock();
+				node.Instructions.AddRange(instrs);
+				// Switches are not followed (remnants of flattening), so neither are their edges.
+				if (block.Targets is not { Count: > 1 }) {
+					if (block.FallThrough != null)
+						node.FallThrough = reachable.IndexOf(block.FallThrough);
+					if (block.Targets != null)
+						node.Targets.AddRange(block.Targets.Select(target => reachable.IndexOf(target)));
+				}
+				graph.Add(node);
 			}
 
-			Handlers.Add(c++, new VMHandler(list));
+			Handlers.Add(c++, new VMHandler(list, graph));
 			//Console.WriteLine(Handlers[c - 1]);
 		}
 	}

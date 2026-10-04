@@ -188,13 +188,13 @@ internal static class VMMethodLowering {
 	// cast has nothing to do at run time. That is `unbox.any T`, which on a reference type is exactly
 	// `castclass T`. Handlers used without an operand are left as nop; any mixed usage is left
 	// undecided, and the methods using it fail the body check instead of being guessed at.
-	public static Dictionary<int, OpCode> ClassifyEmptyHandlers(IEnumerable<VMMethod> methods, PatternMatcher matcher, ModuleDefMD module) {
+	public static Dictionary<int, OpCode> ClassifyEmptyHandlers(IEnumerable<VMMethod> methods, Func<int, OpCode?> map, ModuleDefMD module) {
 		var typed = new Dictionary<int, bool>();	// handler -> every typed use precedes a callvirt
 		var untyped = new HashSet<int>();
 		foreach (var method in methods) {
 			var ins = method.Instructions;
 			for (int i = 0; i < ins.Count; i++) {
-				if (matcher.GetOpcode(ins[i].VirtualOpcode)?.Opcode.Code != Code.Nop)
+				if (map(ins[i].VirtualOpcode)?.Code != Code.Nop)
 					continue;
 				int handler = ins[i].VirtualOpcode;
 				if (ins[i].Operand is not int token || (uint)token >> 24 is not (0x01 or 0x02 or 0x1B) ||
@@ -203,7 +203,7 @@ internal static class VMMethodLowering {
 						untyped.Add(handler);
 					continue;
 				}
-				bool beforeCallvirt = i + 1 < ins.Count && matcher.GetOpcode(ins[i + 1].VirtualOpcode)?.Opcode.Code == Code.Callvirt;
+				bool beforeCallvirt = i + 1 < ins.Count && map(ins[i + 1].VirtualOpcode)?.Code == Code.Callvirt;
 				typed[handler] = (!typed.TryGetValue(handler, out var all) || all) && beforeCallvirt;
 			}
 		}
