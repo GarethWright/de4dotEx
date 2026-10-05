@@ -122,6 +122,13 @@ namespace de4dot.code.deobfuscators {
 
 		protected virtual bool CheckValidName(string name) => optionsBase.ValidNameRegex.IsMatch(name);
 
+		protected IEnumerable<TypeDef> TypesToRemove {
+			get {
+				foreach (var info in typesToRemove)
+					yield return info.obj;
+			}
+		}
+
 		public virtual int Detect() {
 			ScanForObfuscator();
 			return DetectInternal();

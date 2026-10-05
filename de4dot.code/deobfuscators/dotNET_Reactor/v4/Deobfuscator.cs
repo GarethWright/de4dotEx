@@ -19,6 +19,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.RegularExpressions;
 using dnlib.PE;
 using dnlib.DotNet;
@@ -48,6 +49,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		BoolOption foldOpaquePredicates;
 		BoolOption unflattenStateMachines;
 		BoolOption vmReport;
+		BoolOption readableNames;
 
 		public DeobfuscatorInfo()
 			: base(DEFAULT_REGEX) {
@@ -64,6 +66,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			devirtualize = new BoolOption(null, MakeArgName("devirtualize"), "Devirtualize methods", true);
 			foldOpaquePredicates = new BoolOption(null, MakeArgName("fold-predicates"), "Fold constant opaque predicates (DNR anti-tamper field null-checks)", true);
 			unflattenStateMachines = new BoolOption(null, MakeArgName("unflatten"), "Unflatten accumulator-driven state-machine control flow", true);
+			readableNames = new BoolOption(null, MakeArgName("readable-names"), "Rename the readable dictionary-word names some builds generate (learnt from the protector's own types)", true);
 			vmReport = new BoolOption(null, MakeArgName("vm-report"), "Always write the VM handler report (<output>.drvm.txt), not only when a handler is unresolved", false);
 		}
 
@@ -87,6 +90,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				FoldOpaquePredicates = foldOpaquePredicates.Get(),
 				UnflattenStateMachines = unflattenStateMachines.Get(),
 				VmReport = vmReport.Get(),
+				ReadableNames = readableNames.Get(),
 			});
 
 		protected override IEnumerable<Option> GetOptionsInternal() =>
@@ -105,6 +109,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				foldOpaquePredicates,
 				unflattenStateMachines,
 				vmReport,
+				readableNames,
 			};
 	}
 
@@ -125,6 +130,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		EmptyClass emptyClass;
 		ProxyCallFixer proxyCallFixer;
 		Devirtualizer devirtualizer;
+		ReadableNames readableNames;
 
 		bool unpackedNativeFile = false;
 		bool canRemoveDecrypterType = true;
@@ -153,6 +159,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			public bool FoldOpaquePredicates { get; set; }
 			public bool UnflattenStateMachines { get; set; }
 			public bool VmReport { get; set; }
+			public bool ReadableNames { get; set; }
 		}
 
 		public override string Type => DeobfuscatorInfo.THE_TYPE;
@@ -220,13 +227,15 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			return CheckValidName(ns, isRandomNameTypes);
 		}
 
-		public override bool IsValidTypeName(string name) => name != null && CheckValidName(name, isRandomNameTypes);
-		public override bool IsValidMethodName(string name) => name != null && CheckValidName(name, isRandomNameMembers);
-		public override bool IsValidPropertyName(string name) => name != null && CheckValidName(name, isRandomNameMembers);
-		public override bool IsValidEventName(string name) => name != null && CheckValidName(name, isRandomNameMembers);
-		public override bool IsValidFieldName(string name) => name != null && CheckValidName(name, isRandomNameMembers);
+		bool Generated(string name) => readableNames?.IsGenerated(name) == true;
+
+		public override bool IsValidTypeName(string name) => name != null && CheckValidName(name, isRandomNameTypes) && !Generated(name);
+		public override bool IsValidMethodName(string name) => name != null && CheckValidName(name, isRandomNameMembers) && !Generated(name);
+		public override bool IsValidPropertyName(string name) => name != null && CheckValidName(name, isRandomNameMembers) && !Generated(name);
+		public override bool IsValidEventName(string name) => name != null && CheckValidName(name, isRandomNameMembers) && !Generated(name);
+		public override bool IsValidFieldName(string name) => name != null && CheckValidName(name, isRandomNameMembers) && !Generated(name);
 		public override bool IsValidGenericParamName(string name) => name != null && CheckValidName(name, isRandomNameMembers);
-		public override bool IsValidMethodArgName(string name) => name != null && CheckValidName(name, isRandomNameMembers);
+		public override bool IsValidMethodArgName(string name) => name != null && CheckValidName(name, isRandomNameMembers) && readableNames?.IsGeneratedArgName(name) != true;
 		public override bool IsValidMethodReturnArgName(string name) => string.IsNullOrEmpty(name) || CheckValidName(name, isRandomNameMembers);
 		public override bool IsValidResourceKeyName(string name) => name != null && CheckValidName(name, isRandomNameMembers);
 
@@ -1077,6 +1086,14 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			}
 
 			FixEntryPoint();
+
+			// The protector's own types are about to be removed: learn its naming from them first.
+			if (options.ReadableNames) {
+				readableNames = ReadableNames.Learn(TypesToRemove.Concat(new[] { devirtualizer.VMType, decrypterType }));
+				readableNames.Refine(module);
+				if (readableNames.Active)
+					Logger.v("DNR readable names: learnt {0} dictionary words and {1} argument names from the protector's types", readableNames.Vocabulary, readableNames.ArgNames);
+			}
 
 			base.DeobfuscateEnd();
 		}

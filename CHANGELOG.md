@@ -67,6 +67,36 @@ nothing.
 
 ---
 
+## [3.10.16-loxyB4A] - 2026-10-05
+
+### Fixed
+
+- **.NET Reactor's "readable" generated names were kept.** Some builds rename everything to compounds of
+  dictionary words - `TransactionCompressor`, `SyncCentralGenerator(PassiveMatcher ident)`,
+  `m_ChooserFunction` - which pass every validity check, so de4dot treated them as genuine and the output
+  read like code that had not been renamed at all. The dictionary is now learnt from names the protector
+  certainly generated: its own runtime types (the VM, the decrypters and the other types removed during
+  deobfuscation), their nested types and members. A type, method, field, property or event name made up
+  entirely of two or more of those words is renamed as obfuscated; an argument name is renamed if it is
+  one of the protector's argument names and is used almost only in methods whose names are generated
+  (so common names like `value` in genuine code are kept). Nothing is learnt unless the protector's own
+  names are word compounds. `--dr4-readable-names false` turns it off.
+
+### Validated
+
+- On the two samples that use this naming, genuine names survive - bundled libraries
+  (`System.Net.FtpClient`, `Megaget`, `WPFTagControl`, `Amazon.S3`), plugin forms, converters and
+  views - while generated ones get de4dot's usual names (`Form4`, `Control9`, `Stream0`, `method_5`).
+  Both outputs are IL-valid and decompile without errors. Some generated argument names stay, where the
+  same name also appears in genuine-looking methods; that is the conservative side.
+- The other 53 .NET Reactor protected assemblies in the corpus, with renaming on: byte-identical to
+  3.10.15; the detector does not activate on them.
+- One sample also embeds XAML, which de4dot already warns about: with more of its types renamed, a
+  renamed type that BAML refers to by name would no longer resolve at run time. Use `--dont-rename`
+  (or `--dr4-readable-names false`) when the output has to run rather than be read.
+
+---
+
 ## [3.10.15-loxyB4A] - 2026-10-04
 
 ### Added
