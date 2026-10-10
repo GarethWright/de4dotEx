@@ -260,15 +260,24 @@ namespace de4dot.code.deobfuscators.Babel_NET {
 				flag = reader.ReadByte();
 				cipherType = reader.ReadByte();
 				byte pubKeyOffset = reader.ReadByte();
+				byte keyLength = reader.ReadByte();
 
-				key = reader.ReadBytes(reader.ReadByte());
 				if (pubKeyOffset < 64) {
+					key = reader.ReadBytes(keyLength);
+					if (key.Length != keyLength)
+						throw new Exception("Truncated resource key");
 					if (reader.BaseStream.Position < reader.BaseStream.Length)
 						throw new Exception("Expected end of header");
 				}
 				else {
-					Array.Copy(module.Assembly.PublicKey.Data, pubKeyOffset + 12, key, 0, key.Length);
-					//key[5] |= 0x80;
+					// The key is not in the header but taken from the assembly's strong-name public key.
+					var publicKey = module.Assembly?.PublicKey?.Data;
+					if (publicKey == null || publicKey.Length == 0)
+						throw new Exception("Resource key is taken from the public key, but the assembly has none");
+					if (pubKeyOffset + 12 + keyLength > publicKey.Length)
+						throw new Exception($"Resource key ({keyLength} bytes at offset {pubKeyOffset + 12}) runs past the {publicKey.Length}-byte public key");
+					key = new byte[keyLength];
+					Array.Copy(publicKey, pubKeyOffset + 12, key, 0, keyLength);
 				}
 			}
 		}
