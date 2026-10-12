@@ -2,9 +2,11 @@
 
 This fork tracks upstream [GDATAAdvancedAnalytics/de4dotEx](https://github.com/GDATAAdvancedAnalytics/de4dotEx).
 
-Fork releases use the upstream version they are based on plus a patch bump and the `-loxyB4A` tag, so
-`3.10.2-loxyB4A` means "upstream 3.10.0 + this fork's changes". Sections below are split into **this
-fork's changes** and, for context, **what upstream changed** in the releases we rebased onto.
+Fork releases carry the `-loxyB4A` tag. When upstream releases a new version, the next fork release takes
+that version number, so `3.11.0-loxyB4A` means "everything in upstream 3.11.0 + this fork's changes".
+Fork releases in between bump the patch number, so `3.10.2-loxyB4A` means "upstream 3.10.0 + this fork's
+changes". Sections below are split into **this fork's changes** and, for context, **what upstream
+changed** in the releases we rebased onto.
 
 ---
 
