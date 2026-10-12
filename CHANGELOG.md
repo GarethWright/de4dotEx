@@ -67,6 +67,33 @@ nothing.
 
 ---
 
+## [3.11.0-loxyB4A] - 2026-10-12
+
+Version aligned with upstream 3.11.0. Every upstream change up to that release is included.
+
+### Fixed
+
+- **Babel .NET resources whose key is taken from the strong-name public key failed to decrypt**
+  ("Specified key is not a valid size"). When the resource header's key offset is 64 or more, the
+  AES key is not in the header but read from the assembly's public key. de4dot now reads it from
+  there. If the assembly has no public key, or the key would run past its end, de4dot stops with an
+  error that says so instead of decrypting with a wrong key; a truncated key in the header is reported
+  too. Based on upstream PR #48 (Deltafox79); that PR's looser MethodsDecrypter detection is not
+  needed for this and is not included.
+- **Agile .NET detection threw on methods without a body** (upstream #47, closes #42). Assemblies
+  that failed to save because of it now deobfuscate.
+
+### Validated
+
+- The 170-assembly corpus, now including a Babel .NET sample that uses a public-key resource key:
+  every assembly saves, no errors are logged, and every output is IL-valid. The new sample saves and
+  its resources decrypt; the other 169 outputs are byte-identical to 3.10.16.
+- A copy of that sample with its public key removed fails with the new error message rather than an
+  unrelated exception.
+- Both builds (.NET 10 and .NET Framework 4.8) succeed.
+
+---
+
 ## [3.10.16-loxyB4A] - 2026-10-05
 
 ### Fixed
