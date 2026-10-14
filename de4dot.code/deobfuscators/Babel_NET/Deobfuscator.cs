@@ -18,6 +18,7 @@
 */
 
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.RegularExpressions;
 using dnlib.DotNet;
 using de4dot.blocks;
@@ -86,6 +87,7 @@ namespace de4dot.code.deobfuscators.Babel_NET {
 		DoubleValueInliner doubleValueInliner;
 		ProxyCallFixer proxyCallFixer;
 		MethodsDecrypter methodsDecrypter;
+		VirtualizedMethodsDecrypter virtualizedMethodsDecrypter;
 
 		internal class Options : OptionsBase {
 			public bool InlineMethods { get; set; }
@@ -124,6 +126,7 @@ namespace de4dot.code.deobfuscators.Babel_NET {
 					ToInt32(constantsDecrypter.Detected) +
 					ToInt32(proxyCallFixer.Detected) +
 					ToInt32(methodsDecrypter.Detected) +
+					ToInt32(virtualizedMethodsDecrypter.Detected) +
 					ToInt32(HasMetadataStream("Babel"));
 			if (sum > 0)
 				val += 100 + 10 * (sum - 1);
@@ -148,6 +151,8 @@ namespace de4dot.code.deobfuscators.Babel_NET {
 			proxyCallFixer.FindDelegateCreator();
 			methodsDecrypter = new MethodsDecrypter(module, resourceDecrypterCreator.Create(), DeobfuscatedFile.DeobfuscatorContext);
 			methodsDecrypter.Find();
+			virtualizedMethodsDecrypter = new VirtualizedMethodsDecrypter(module, resourceDecrypterCreator.Create());
+			virtualizedMethodsDecrypter.Find();
 		}
 
 		void FindBabelAttribute() {
@@ -203,6 +208,8 @@ namespace de4dot.code.deobfuscators.Babel_NET {
 			if (options.DecryptMethods) {
 				methodsDecrypter.Initialize(DeobfuscatedFile, this);
 				methodsDecrypter.Decrypt();
+				virtualizedMethodsDecrypter.Initialize(DeobfuscatedFile);
+				virtualizedMethodsDecrypter.Decrypt(DeobfuscatedFile);
 			}
 
 			if (options.DecryptConstants) {
@@ -263,7 +270,28 @@ namespace de4dot.code.deobfuscators.Babel_NET {
 			}
 
 			RemoveProxyDelegates(proxyCallFixer);
+			RemoveVirtualizationRuntime();
 			base.DeobfuscateEnd();
+		}
+
+		// Once no stub calls the dispatcher, the virtualization runtime and its code image are unused.
+		void RemoveVirtualizationRuntime() {
+			if (!options.DecryptMethods || !virtualizedMethodsDecrypter.Detected || virtualizedMethodsDecrypter.NumRestored == 0)
+				return;
+			var dispatcher = virtualizedMethodsDecrypter.Dispatcher;
+			foreach (var type in module.GetTypes()) {
+				if (type == dispatcher.DeclaringType)
+					continue;
+				foreach (var method in type.Methods)
+					if (method.Body != null && DotNetUtils.CallsMethod(method, dispatcher.FullName))
+						return;
+			}
+			var runtimeTypes = virtualizedMethodsDecrypter.GetRuntimeTypes().ToList();
+			if (runtimeTypes.Count == 0)
+				return;
+			foreach (var type in runtimeTypes)
+				AddTypeToBeRemoved(type, "Code virtualization runtime type");
+			AddResourceToBeRemoved(virtualizedMethodsDecrypter.Resource, "Virtualized code");
 		}
 
 		void RemoveInlinedMethods() {
