@@ -69,7 +69,7 @@ nothing.
 
 ---
 
-## [Unreleased]
+## [3.11.1-loxyB4A] - 2026-10-14
 
 ### Added
 
