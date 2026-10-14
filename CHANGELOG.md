@@ -69,6 +69,56 @@ nothing.
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Babel .NET virtualized methods are restored.** Babel's code virtualization replaces a method's body
+  with a stub that packs the arguments and calls a dispatcher, which reads the method from an encrypted
+  resource and runs it as a `DynamicMethod`. The resource holds a small metadata image and one record
+  per method (signature, max stack, locals, exception clauses and IL), with every opcode replaced by a
+  per-build number and 32-bit operands XORed with a key derived from the method's name. de4dot now
+  reverses that translation, so each body comes back exactly. Nothing is tied to a particular build: the
+  runtime's types are found by what they do, the opcode table is recovered by emulating the runtime's own
+  opcode writer for every input, the record key and name-hash seed are read from their IL constants, and
+  the operand kinds are classified by what each case of the emitter's switch calls. Anything that cannot
+  be recovered is logged and that stub is left as it was. Once no stub calls the dispatcher, the
+  virtualization runtime types and the code resource are removed.
+
+### Fixed
+
+- **Babel .NET output was full of opaque predicates.** Decompiled code showed `|| 1 == 0`, `&& 0 == 0`,
+  `|| false` and `? true : false` throughout, both in ordinary methods and in devirtualized ones. Babel
+  computes the constant in one block and branches on it in another (`<cond>; brtrue A; ldc.i4.1;
+  J: brtrue T ... A: ldc.i4.0; br J`), so de4dot's folder, which looks at one block at a time, never saw
+  it. A new cflow pass, ConstantJoinCflowDeobfuscator, copies such a join block (side-effect-free stack
+  operations ending in a conditional branch or switch) into each predecessor that pushes the constants,
+  but only when that decides the branch; the existing folder then turns the copy into a plain jump. Only
+  Babel enables it: run for every obfuscator it would also rewrite ordinary compiler output (66 of the
+  corpus's other outputs change).
+
+### Validated
+
+- On the Babel sample: all 259 virtualized methods are restored (3.11.0 left 259 dispatcher stubs) and
+  27 runtime types plus the code resource are removed. Decompiled files containing opaque predicates go
+  from 250 to 1, and that one `? true : false` comes from the compiler's own pattern-matching code. IL
+  instructions drop from 98,739 to 86,789. Every method body is stack-consistent, and the decompiled
+  diffs that were checked are equivalent.
+- PEVerify reports one error that 3.11.0 did not, in a restored body (3.11.0 only had its stub): a
+  property getter uses `ldflda` on a readonly `Nullable<DateTime>` field to call `HasValue` and `Value`
+  ("Cannot change initonly field outside its .ctor"). The restored body is exact. Babel's record stores
+  those two instructions under a different virtual opcode from the method's `ldfld`s, and the runtime's
+  own opcode writer emits `0x7C` (`ldflda`) for it. It is also what the C# compiler emits: Roslyn uses
+  `ldflda` for `HasValue`/`Value` on a readonly nullable field, for .NET Framework 4.8 and .NET 10 alike,
+  and PEVerify reports the same error on that output. The opaque-predicate pass adds no PEVerify errors.
+  All other errors are the same as in 3.11.0 and come from references that are not next to the sample.
+- The 170-assembly corpus, with the same command line as 3.11.0: the other 169 outputs are byte-identical,
+  logs match, and exit codes match. With this command line `Microsoft.EntityFrameworkCore.dll` fails with
+  "Interface method already initialized" in 3.11.0 as well.
+- Both builds (.NET 10 and .NET Framework 4.8) succeed.
+
+---
+
 ## [3.11.0-loxyB4A] - 2026-10-12
 
 Version aligned with upstream 3.11.0. Every upstream change up to that release is included.
