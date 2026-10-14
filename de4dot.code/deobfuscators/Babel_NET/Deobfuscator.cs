@@ -106,6 +106,8 @@ namespace de4dot.code.deobfuscators.Babel_NET {
 				var list = new List<IBlocksDeobfuscator>();
 				if (CanInlineMethods)
 					list.Add(new BabelMethodCallInliner());
+				// Babel's control flow obfuscation pushes the condition in one block and branches on it in another
+				list.Add(new ConstantJoinCflowDeobfuscator());
 				return list;
 			}
 		}
