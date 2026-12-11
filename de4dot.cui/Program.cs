@@ -66,7 +66,8 @@ namespace de4dot.cui {
 				result[p.Type] = p;
 		}
 
-		static IList<IDeobfuscatorInfo> CreateDeobfuscatorInfos() {
+		// Also used by de4dot.mcp to find the deobfuscators and their options.
+		public static IList<IDeobfuscatorInfo> CreateDeobfuscatorInfos() {
 			var local = new List<IDeobfuscatorInfo> {
 				new de4dot.code.deobfuscators.Unknown.DeobfuscatorInfo(),
 				new de4dot.code.deobfuscators.Agile_NET.DeobfuscatorInfo(),
@@ -119,7 +120,7 @@ namespace de4dot.cui {
 				Logger.n("");
 				var asm = Assembly.GetExecutingAssembly();
 				var infoVer = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-				// InformationalVersion carries the "3.11.1-loxyB4A" tag; strip any "+<sourcerevision>" suffix.
+				// InformationalVersion carries the "3.12.0-loxyB4A" tag; strip any "+<sourcerevision>" suffix.
 				var verStr = string.IsNullOrEmpty(infoVer) ? asm.GetName().Version?.ToString() : infoVer.Split('+')[0];
 				Logger.n("de4dotEx v{0}", verStr);
 				Logger.n("  .NET Reactor: VM devirtualization (handler behaviour inference, VM report),");
