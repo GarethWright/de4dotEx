@@ -160,6 +160,11 @@ namespace de4dot.blocks.cflow {
 						if (val.IsValid)
 							newInstr = GetLoadRealInstruction(val.Value);
 					}
+					// A native-sized result (conv.i/conv.u) has no ldc form: ldc.i4/ldc.i8 would change its
+					// stack type from native int to int32/int64, which breaks e.g. `localloc` sizes and
+					// UIntPtr locals. The emulator still tracks the value for the instructions after it.
+					if (newInstr != null && PushesNativeInt(instr.OpCode.Code))
+						newInstr = null;
 					if (newInstr != null) {
 						block.Insert(i + 1, Instruction.Create(OpCodes.Pop));
 						block.Insert(i + 2, newInstr);
@@ -179,6 +184,20 @@ namespace de4dot.blocks.cflow {
 			}
 
 			return modified;
+		}
+
+		static bool PushesNativeInt(Code code) {
+			switch (code) {
+			case Code.Conv_I:
+			case Code.Conv_U:
+			case Code.Conv_Ovf_I:
+			case Code.Conv_Ovf_I_Un:
+			case Code.Conv_Ovf_U:
+			case Code.Conv_Ovf_U_Un:
+				return true;
+			default:
+				return false;
+			}
 		}
 
 		bool VerifyValidArgs(Instruction instr) {

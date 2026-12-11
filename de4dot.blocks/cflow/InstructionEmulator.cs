@@ -732,9 +732,19 @@ namespace de4dot.blocks.cflow {
 			// The emulator has no notion of "native" sizes, so this is messy.
 			switch (val1.valueType) {
 			case ValueType.Int32:	valueStack.Push(Int64Value.Conv_U8((Int32Value)val1)); break;
-			case ValueType.Int64:	valueStack.Push(Int64Value.Conv_U8((Int64Value)val1)); break;
+			case ValueType.Int64:	valueStack.Push(Conv_U_Int64((Int64Value)val1)); break;
 			default:				valueStack.Push(Int64Value.CreateUnknown()); break;
 			}
+		}
+
+		// conv.u of an int64 truncates to 32 bits in a 32-bit process and is a no-op in a 64-bit one.
+		// Only what both agree on is known: the low 32 bits, and each high bit that is known to be 0.
+		// Treating it as a no-op "proves" checks such as `(ulong)(nuint)x == x` always true and lets
+		// the dead code remover delete their overflow branch.
+		static Int64Value Conv_U_Int64(Int64Value val) {
+			const ulong high = 0xFFFFFFFF00000000UL;
+			ulong knownZeroHigh = val.ValidMask & ~(ulong)val.Value & high;
+			return new Int64Value(val.Value & 0xFFFFFFFFL, (val.ValidMask & ~high) | knownZeroHigh);
 		}
 
 		void Emulate_Conv_Ovf_I1(Instruction instr) {

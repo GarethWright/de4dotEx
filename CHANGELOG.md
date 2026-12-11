@@ -69,6 +69,54 @@ nothing.
 
 ---
 
+## [Unreleased]
+
+Merges upstream 3.12.0. Every upstream change up to that release is included.
+
+### Changed (from upstream)
+
+- **Code from the input file is no longer run unless you ask for it.** Babel .NET constant arrays,
+  Eazfuscator.NET and ILProtector dynamic decryption, and dynamic method decryption (e.g. Agile .NET
+  when static decryption fails) now stop with an error unless `--unsafe-code-execution` is passed.
+  None of this fork's additions run code from the input file: the Babel devirtualizer only reads the
+  runtime's IL, and the .NET Reactor evaluator only calls an allow-list of framework crypto, stream
+  and encoding types. No assembly in the corpus needs the flag.
+- Embedded assemblies are only written inside the output directory, and never overwrite a file.
+- The MCP server authenticates its HTTP API.
+- Babel .NET methods-decrypter detection no longer requires a `Hashtable` field (upstream PR #48).
+  3.11.0 left this out; it is in upstream now, and it changes no output in the corpus.
+
+### Fixed
+
+- **Upstream 3.12.0's `conv.u` emulation changed and removed ordinary code.** The emulator treated
+  `conv.u` as a 64-bit no-op. Two things followed:
+  - The constant folder rewrote `ldc.i4 N; conv.u` as `ldc.i8 N`, which changes the value's stack type
+    from native int to int64. This affected `stackalloc` sizes, `nuint` locals and `Span` constructors
+    in 29 corpus assemblies, including Newtonsoft.Json and ZstdSharp.
+  - Range checks such as `(ulong)(nuint)x == x` looked always true, so their error branches were
+    deleted. On a 32-bit process that check can fail.
+
+  `conv.u` of an int64 is now only known where 32-bit and 64-bit processes agree: the low 32 bits, plus
+  each high bit that is known to be 0. The constant folder no longer replaces a native-sized
+  conversion with an `ldc`. The emulator still tracks the value, so the rest of upstream's emulator
+  work is unchanged.
+- The array-size check from 3.10.x is kept in upstream's reworked `newarr` emulation, which now also
+  takes 64-bit sizes. A size that is not fully known still gives an unknown array rather than an empty
+  one.
+- The Babel .NET public-key resource key fix from 3.11.0 is kept over upstream's version of PR #48.
+  Upstream's version decrypts with an all-zero key when the assembly has no public key.
+
+### Validated
+
+- The 170-assembly corpus, with the same command line as 3.11.1: every assembly saves, no errors are
+  logged, exit codes match and every output is IL-valid. 169 outputs are byte-identical to 3.11.1,
+  including all 259 restored methods in the Babel sample. The other output is ZstdSharp, where one
+  method loses a branch that can never be taken: `nuint v = 0; if (v != 0) ...`. Without the fixes
+  above, 29 outputs differed.
+- Both builds (.NET 10 and .NET Framework 4.8) succeed, and so does the MCP server.
+
+---
+
 ## [3.11.1-loxyB4A] - 2026-10-14
 
 ### Added
