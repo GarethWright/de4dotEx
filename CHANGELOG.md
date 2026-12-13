@@ -69,9 +69,9 @@ nothing.
 
 ---
 
-## [Unreleased]
+## [3.12.0-loxyB4A] - 2026-12-13
 
-Merges upstream 3.12.0. Every upstream change up to that release is included.
+Version aligned with upstream 3.12.0. Every upstream change up to that release is included.
 
 ### Changed (from upstream)
 
