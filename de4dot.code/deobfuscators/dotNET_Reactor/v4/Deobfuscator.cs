@@ -130,6 +130,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		EmptyClass emptyClass;
 		ProxyCallFixer proxyCallFixer;
 		Devirtualizer devirtualizer;
+		rvm.RvmDevirtualizer rvmDevirtualizer;
 		ReadableNames readableNames;
 
 		bool unpackedNativeFile = false;
@@ -247,7 +248,8 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					ToInt32(booleanDecrypter.Detected) +
 					ToInt32(assemblyResolver.Detected) +
 					ToInt32(resourceResolver.Detected) +
-					ToInt32(devirtualizer.Detected);
+					ToInt32(devirtualizer.Detected) +
+					ToInt32(rvmDevirtualizer.Detected);
 			if (sum > 0)
 				val += 100 + 10 * (sum - 1);
 
@@ -266,6 +268,8 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			proxyCallFixer.FindDelegateCreator(module);
 			devirtualizer = new Devirtualizer(DeobfuscatedFile, module);
 			devirtualizer.Find();
+			rvmDevirtualizer = new rvm.RvmDevirtualizer(module);
+			rvmDevirtualizer.Find();
 			stringDecrypter = new StringDecrypter(module);
 			stringDecrypter.Find(DeobfuscatedFile);
 			booleanDecrypter = new BooleanDecrypter(module);
@@ -483,6 +487,8 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			newOne.proxyCallFixer = new ProxyCallFixer(module, proxyCallFixer);
 			newOne.devirtualizer = new Devirtualizer(DeobfuscatedFile, module);
 			newOne.devirtualizer.Find();
+			newOne.rvmDevirtualizer = new rvm.RvmDevirtualizer(module);
+			newOne.rvmDevirtualizer.Find();
 			newOne.stringDecrypter = new StringDecrypter(module, stringDecrypter);
 			newOne.booleanDecrypter = new BooleanDecrypter(module, booleanDecrypter);
 			newOne.assemblyResolver = new AssemblyResolver(module, assemblyResolver);
@@ -565,6 +571,8 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 
 			if (devirtualizer.Detected && options.Devirtualize)
 				devirtualizer.Devirtualize((DeobfuscatedFile as IObfuscatedFile)?.NewFilename, options.VmReport);
+			if (rvmDevirtualizer.Detected && options.Devirtualize)
+				rvmDevirtualizer.Devirtualize();
 
 			// Inlines '<Module>{7212c6df-0f39-43d5-b7b8-3f24c0ebccff}'::m_1b8cd98d5e234215af7340e19a570660 references.
 			var cflowInliner = new CflowConstantsInliner(module, DeobfuscatedFile);
@@ -1079,6 +1087,14 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				AddTypeToBeRemoved(decrypterType, "Decrypter type");
 			else
 				Logger.v("Could not remove decrypter type");
+
+			if (rvmDevirtualizer.Detected && options.Devirtualize) {
+				var cleanup = rvmDevirtualizer.Cleanup(new HashSet<TypeDef>(TypesToRemove));
+				AddMethodsToBeRemoved(cleanup.Methods, "Register VM stub");
+				AddTypesToBeRemoved(cleanup.Types, "Register VM runtime type");
+				if (cleanup.RemoveResource)
+					AddResourceToBeRemoved(rvmDevirtualizer.Resource, "Register VM program");
+			}
 
 			if (devirtualizer.CanRemoveType) {
 				AddTypeToBeRemoved(devirtualizer.VMType, "VM type");
