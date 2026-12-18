@@ -428,6 +428,8 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 						}
 						break;
 					}
+					if (newStartIndex < 0)
+						continue;
 					endIndex = newEndIndex;
 					startIndex = newStartIndex;
 					tmpLocal = CheckLocal(instrs[startIndex], true);
@@ -437,6 +439,77 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				startIndex = 0;
 				tmpLocal = null;
 				return false;
+			}
+
+			protected abstract uint CalculateMagic(uint input);
+
+			protected delegate bool WindowFinder(IList<Instruction> instrs, out int startIndex, out int endIndex, out Local tmpLocal);
+
+			// The keystream step can be gone from the cleaned body. When a build's step does not use its
+			// input (it overwrites the running sum with constants before mixing), cflow cleanup correctly
+			// folds the whole step to `sum + C` and the patterns no longer match. The method's IL in the
+			// file still has the step, so search that instead. The window is emulated linearly, so it is
+			// only used if it has no branches (apart from the zero-check branches the V3 emulation handles
+			// when `allowBneUn` is set) and if it gives a fully known value.
+			protected bool FindInOriginalBody(WindowFinder find, bool allowBneUn, ref IList<Instruction> origInstrs, out int startIndex, out int endIndex) {
+				startIndex = endIndex = 0;
+				if (method.Module is not ModuleDefMD mod || method.RVA == 0)
+					return false;
+				CilBody body;
+				try {
+					body = mod.ReadCilBody(method.Parameters, method.RVA, new GenericParamContext(method.DeclaringType, method));
+				}
+				catch (Exception ex) when (ex is BadImageFormatException || ex is System.IO.IOException || ex is ArgumentException) {
+					return false;
+				}
+				if (body?.Instructions == null || body.Instructions.Count == 0)
+					return false;
+
+				var savedLocals = locals;
+				var savedEmuLocal = emuLocal;
+				var savedInstructions = instructions;
+				locals = new List<Local>(body.Variables);
+				var instrs = body.Instructions;
+				if (find(instrs, out startIndex, out endIndex, out var local) && local != null &&
+						IsLinear(instrs, startIndex, endIndex, allowBneUn)) {
+					emuLocal = local;
+					instructions = instrs.Skip(startIndex).Take(endIndex - startIndex + 1).Select(x => x.Clone()).ToList();
+					if (MagicIsKnown()) {
+						instructions = savedInstructions;
+						origInstrs = instrs;
+						Logger.v("Using the DNR resource keystream step from the method's original IL");
+						return true;
+					}
+				}
+				locals = savedLocals;
+				emuLocal = savedEmuLocal;
+				instructions = savedInstructions;
+				return false;
+			}
+
+			static bool IsLinear(IList<Instruction> instrs, int start, int end, bool allowBneUn) {
+				if (start < 0 || end < start || end >= instrs.Count)
+					return false;
+				for (int i = start; i <= end; i++) {
+					var instr = instrs[i];
+					if (instr.OpCode.FlowControl == FlowControl.Next)
+						continue;
+					if (allowBneUn && (instr.OpCode.Code == Code.Bne_Un || instr.OpCode.Code == Code.Bne_Un_S))
+						continue;
+					return false;
+				}
+				return true;
+			}
+
+			bool MagicIsKnown() {
+				try {
+					CalculateMagic(0x12345678);
+					return true;
+				}
+				catch (Exception ex) when (ex is ApplicationException || ex is InvalidOperationException || ex is NullReferenceException ||
+					ex is ArgumentException || ex is IndexOutOfRangeException || ex is InvalidCastException) {
+					return false;
+				}
 			}
 
 			/**
@@ -516,10 +589,12 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 
 				if (!Find(origInstrs, out int emuStartIndex, out int emuEndIndex, out emuLocal)) {
 					if (!FindStartEnd(origInstrs, out emuStartIndex, out emuEndIndex, out emuLocal))
-						if (!FindStartEnd2(ref origInstrs, out emuStartIndex, out emuEndIndex, out emuLocal, out emuArg, ref emuMethod, ref locals))
-							return false;
-						else
+						if (FindStartEnd2(ref origInstrs, out emuStartIndex, out emuEndIndex, out emuLocal, out emuArg, ref emuMethod, ref locals))
 							isNewDecrypter = true;
+						else if (!FindInOriginalBody(FindWindow, false, ref origInstrs, out emuStartIndex, out emuEndIndex)) {
+							Logger.w("Could not find the DNR resource keystream step in {0}", method);
+							return false;
+						}
 				}
 
 				if (!isNewDecrypter) {
@@ -534,6 +609,9 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 
 				return true;
 			}
+
+			bool FindWindow(IList<Instruction> instrs, out int startIndex, out int endIndex, out Local tmpLocal) =>
+				Find(instrs, out startIndex, out endIndex, out tmpLocal) || FindStartEnd(instrs, out startIndex, out endIndex, out tmpLocal);
 
 			bool Find(IList<Instruction> instrs, out int startIndex, out int endIndex, out Local tmpLocal) {
 				startIndex = 0;
@@ -655,7 +733,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				return decrypted;
 			}
 
-			uint CalculateMagic(uint input) {
+			protected override uint CalculateMagic(uint input) {
 				if (emuArg == null) {
 					instrEmulator.Initialize(method, method.Parameters, locals, method.Body.InitLocals, false);
 					instrEmulator.SetLocal(emuLocal, new Int32Value((int)input));
@@ -701,8 +779,11 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				var origInstrs = method.Body.Instructions;
 
 				if (!Find(origInstrs, out int emuStartIndex, out int emuEndIndex, out emuLocal)) {
-					if (!FindStartEnd(origInstrs, out emuStartIndex, out emuEndIndex, out emuLocal))
+					if (!FindStartEnd(origInstrs, out emuStartIndex, out emuEndIndex, out emuLocal) &&
+							!FindInOriginalBody(FindWindow, true, ref origInstrs, out emuStartIndex, out emuEndIndex)) {
+						Logger.w("Could not find the DNR resource keystream step in {0}", method);
 						return false;
+					}
 				}
 
 				int count = emuEndIndex - emuStartIndex + 1;
@@ -714,6 +795,9 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 
 				return true;
 			}
+
+			bool FindWindow(IList<Instruction> instrs, out int startIndex, out int endIndex, out Local tmpLocal) =>
+				Find(instrs, out startIndex, out endIndex, out tmpLocal) || FindStartEnd(instrs, out startIndex, out endIndex, out tmpLocal);
 
 			bool Find(IList<Instruction> instrs, out int startIndex, out int endIndex, out Local tmpLocal) {
 				startIndex = 0;
@@ -798,7 +882,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				return decrypted;
 			}
 
-			uint CalculateMagic(uint input) {
+			protected override uint CalculateMagic(uint input) {
 				instrEmulator.Initialize(method, method.Parameters, locals, method.Body.InitLocals, false);
 				instrEmulator.SetLocal(emuLocal, new Int32Value((int)input));
 
@@ -1046,7 +1130,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				return decrypted;
 			}
 
-			uint CalculateMagic(uint input) {
+			protected override uint CalculateMagic(uint input) {
 				instrEmulator.Initialize(emuMethod, emuMethod.Parameters, locals, emuMethod.Body.InitLocals, false);
 				instrEmulator.SetLocal(emuLocal, new Int32Value((int)input));
 
@@ -1206,7 +1290,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				return decrypted;
 			}
 
-			uint CalculateMagic(uint input) {
+			protected override uint CalculateMagic(uint input) {
 				instrEmulator.Initialize(_emuMethod, _emuMethod.Parameters, locals, _emuMethod.Body.InitLocals, true);
 				instrEmulator.SetArg(new Parameter(1), new Int32Value((int)input));
 

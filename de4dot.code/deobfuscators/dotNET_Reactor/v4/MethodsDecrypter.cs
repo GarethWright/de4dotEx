@@ -129,6 +129,8 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			XorEncrypt(methodsData);
 
 			var methodsDataReader = ByteArrayDataReaderFactory.CreateReader(methodsData);
+			// Set when the entry layout was decided by the data rather than by the decrypter's IL.
+			bool? entryOldCode = null;
 
 			int tmp;
 			bool hasReadMethod = FindBinaryReaderMethod(simpleDeobfuscator, out var popCallsCount);
@@ -195,8 +197,12 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 			// which both corrupts the image being patched and throws out of the dnlib reader, aborting the whole
 			// run. Bail out instead - the caller then simply continues without method decryption.
 			if (!MethodsDataLooksSane(methodsData, (int)methodsDataReader.Position, patchCount, mode, hooksJitter, tmp)) {
-				Logger.w("Encrypted methods data does not match a known layout; skipping method decryption");
-				return false;
+				if (!TryRuntimeHeader(methodsData, hooksJitter, out int headerEnd, out patchCount, out mode, out entryOldCode)) {
+					Logger.w("Encrypted methods data does not match a known layout; skipping method decryption");
+					return false;
+				}
+				methodsDataReader.Position = (uint)headerEnd;
+				tmp = 0;
 			}
 
 			if ((tmp & 0xFF000000) == 0x06000000) {
@@ -216,7 +222,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				// DNR 3.9.8.0, 4.0+
 
 				PatchDwords(peImage, ref methodsDataReader, patchCount);
-				bool oldCode = !IsNewer45Decryption(encryptedResource.Method);
+				bool oldCode = entryOldCode ?? !IsNewer45Decryption(encryptedResource.Method);
 				bool isUsingOffset = !IsUsingRva(encryptedResource.Method);
 				while (methodsDataReader.Position < methodsData.Length - 1) {
 					uint rva = (uint) methodsDataReader.ReadInt32();
@@ -396,6 +402,87 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 				entries++;
 			}
 			return entries > 0;
+		}
+
+		// Newer builds encode the methods data header: each Int32 is XORed with a value derived from its
+		// index and the ints are stored in a shuffled order, so none of the plain-header parses above can
+		// read it. The runtime decodes it with a helper that takes its reader class (a wrapper around a
+		// BinaryReader) and returns an object of Int32 fields, so find that helper by its shape and run it
+		// on the data. That gives the header's length and values without knowing the encoding.
+		//
+		// Which value is the patch count is not known either, so it is checked: a candidate is accepted
+		// only if it makes the rest of the data walk exactly to its end as an entry list, and only if no
+		// other candidate does. The same goes for the entry layout (12-byte or 8-byte entry headers): the
+		// IL patterns that pick it are build-specific too, so both are tried.
+		bool TryRuntimeHeader(byte[] data, bool hooksJitter, out int headerEnd, out int patchCount, out int mode, out bool? oldCodeLayout) {
+			headerEnd = patchCount = mode = 0;
+			oldCodeLayout = null;
+			var decrypter = encryptedResource.Method;
+			if (decrypter?.Body == null)
+				return false;
+			var tried = new HashSet<MethodDef>();
+			foreach (var instr in decrypter.Body.Instructions) {
+				if (instr.OpCode.Code != Code.Call || instr.Operand is not MethodDef reader || !tried.Add(reader))
+					continue;
+				var readerCtor = GetReaderClassCtor(reader);
+				if (readerCtor == null || !ReturnsInt32Record(reader))
+					continue;
+				var header = DispatchEvaluator.RunReader(module, readerCtor, reader, data, out long bytesRead);
+				if (header == null || bytesRead <= 0 || bytesRead > data.Length)
+					continue;
+
+				int pos = (int)bytesRead;
+				int found = 0;
+				foreach (int candidate in header.Distinct()) {
+					if (candidate < 0 || (long)pos + (long)candidate * 8 > data.Length)
+						continue;
+					foreach (bool oldCode in new[] { false, true }) {
+						if (IsValidEntryLayout(data, pos, candidate, oldCode)) {
+							found++;
+							patchCount = candidate;
+							mode = 1;
+							oldCodeLayout = oldCode;
+						}
+					}
+					if (hooksJitter && IsValidJitterEntryLayout(data, pos, candidate)) {
+						found++;
+						patchCount = candidate;
+						mode = 0;
+						oldCodeLayout = null;
+					}
+				}
+				if (found == 1) {
+					headerEnd = pos;
+					Logger.v("Methods data header decoded by running {0}: {1} bytes, patchCount={2}, mode={3}, entry headers={4}",
+						reader, pos, patchCount, mode, oldCodeLayout == null ? "jitter" : oldCodeLayout.Value ? "12 bytes" : "8 bytes");
+					return true;
+				}
+				Logger.v("Methods data header read by {0} ({1} bytes: {2}) gives {3} valid layouts", reader, pos,
+					string.Join(", ", header.Select(v => "0x" + v.ToString("X"))), found);
+				oldCodeLayout = null;
+			}
+			return false;
+		}
+
+		// The runtime's reader class: a module class with a BinaryReader field and a constructor taking a
+		// Stream. Returns that constructor if `method`'s only parameter is such a class.
+		static MethodDef GetReaderClassCtor(MethodDef method) {
+			if (!method.IsStatic || !method.HasBody || method.Parameters.Count != 1)
+				return null;
+			var type = method.Parameters[0].Type.TryGetTypeDef();
+			if (type == null || type.IsValueType || type.Module != method.Module)
+				return null;
+			if (!type.Fields.Any(f => !f.IsStatic && f.FieldType.FullName == "System.IO.BinaryReader"))
+				return null;
+			return type.FindConstructors().FirstOrDefault(c => c.Parameters.Count == 2 && c.Parameters[1].Type.FullName == "System.IO.Stream");
+		}
+
+		static bool ReturnsInt32Record(MethodDef method) {
+			var type = method.ReturnType.TryGetTypeDef();
+			if (type == null || type.Module != method.Module)
+				return false;
+			var fields = type.Fields.Where(f => !f.IsStatic).ToList();
+			return fields.Count >= 3 && fields.All(f => f.FieldType.ElementType == ElementType.I4);
 		}
 
 		// True if the header we parsed yields an entry list that consumes the data exactly, for whichever of

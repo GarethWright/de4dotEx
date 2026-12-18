@@ -19,6 +19,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using dnlib.DotNet;
 using dnlib.DotNet.Emit;
 
@@ -225,6 +226,10 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 		// Where the run stopped, for -vv. Only the first stop is interesting: later ones are
 		// consequences of it.
 		string abortReason;
+		// Set only by RunReader: lets newobj build instances of the module's value types. They are
+		// modelled as references, which is wrong once a struct is copied and one copy is written, so the
+		// decrypter runs keep refusing them; a reader helper only builds a struct and returns it.
+		bool allowValueTypeObjects;
 
 		DispatchEvaluator(ModuleDefMD module, int pointerSize, byte[] resourceData) {
 			this.module = module;
@@ -255,6 +260,42 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					return result;
 			}
 			return null;
+		}
+
+		// Runs one of the runtime's own reader helpers over `data`: `readerCtor` wraps a Stream (the
+		// runtime's reader class), and `reader` takes such a wrapper and returns an object whose instance
+		// fields are all Int32. Returns those fields in declaration order, plus how many bytes were read,
+		// or null if any of it could not be determined.
+		public static int[] RunReader(ModuleDefMD module, MethodDef readerCtor, MethodDef reader, byte[] data, out long bytesRead) {
+			bytesRead = 0;
+			if (module == null || readerCtor?.DeclaringType == null || reader == null || !reader.HasBody || data == null)
+				return null;
+			var ev = new DispatchEvaluator(module, 8, null) { allowValueTypeObjects = true };
+			try {
+				var stream = new StreamValue(data);
+				var wrapper = new ObjectValue(readerCtor.DeclaringType);
+				if (readerCtor.HasBody && ev.Run(readerCtor, new object[] { wrapper, stream }, 1, out _) != RunResult.Completed)
+					return null;
+				if (ev.Run(reader, new object[] { wrapper }, 1, out object result) != RunResult.Completed || stream.Poisoned)
+					return null;
+				if (result is not ObjectValue obj)
+					return null;
+				var fields = obj.Type.Fields.Where(f => !f.IsStatic).ToList();
+				if (fields.Count == 0)
+					return null;
+				var values = new int[fields.Count];
+				for (int i = 0; i < values.Length; i++) {
+					if (fields[i].FieldType.ElementType != ElementType.I4 || !obj.Fields.TryGetValue(fields[i], out object v) || v is not int iv)
+						return null;
+					values[i] = iv;
+				}
+				bytesRead = stream.Position;
+				return values;
+			}
+			catch (Exception ex) when (ex is InvalidOperationException || ex is ArgumentException || ex is NullReferenceException ||
+				ex is IndexOutOfRangeException || ex is InvalidCastException || ex is System.IO.IOException) {
+				return null;
+			}
 		}
 
 		List<byte[]> EvaluateOnce(MethodDef method, int?[] intArgs) {
@@ -1095,7 +1136,7 @@ namespace de4dot.code.deobfuscators.dotNET_Reactor.v4 {
 					return true;
 				}
 				var ctor = called.ResolveMethodDef();
-				if (ctor != null && ctor.Module == module && ctor.DeclaringType != null && !ctor.DeclaringType.IsValueType) {
+				if (ctor != null && ctor.Module == module && ctor.DeclaringType != null && (allowValueTypeObjects || !ctor.DeclaringType.IsValueType)) {
 					var instance = new ObjectValue(ctor.DeclaringType);
 					var ctorArgs = new object[args.Length + 1];
 					ctorArgs[0] = instance;
