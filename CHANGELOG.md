@@ -58,6 +58,13 @@ Removal is restricted to provably dead code (non-public, provably constant, unre
 the public API surface of the output is byte-identical with the pass off vs on — only obfuscator
 plumbing is deleted. It can be turned off with `--dr4-fold-predicates false`.
 
+**5. It devirtualizes .NET Reactor's register VM.** Newer Reactor builds can move method bodies into a
+register-based VM, which is a different design from the stack VM that upstream's `dr4` devirtualizer
+handles. Upstream 3.12.0 leaves these methods as calls into the VM interpreter. This fork lifts them
+back to CIL, including their exception handlers, and inlines the VM's call stubs. When nothing else
+needs the VM runtime and its program resource, it removes them too. Methods it cannot lift are left
+unchanged, with a warning that gives the reason.
+
 ### Where upstream is ahead
 
 Worth being clear about the scope: upstream is the source of essentially all functionality here,
@@ -66,6 +73,47 @@ decrypter redundant, the Babel .NET and ConfuserEx fixes, the VM opcode support,
 retarget. This fork carries a small set of targeted changes on top and is rebased onto upstream rather than
 diverging from it. The right long-term outcome is for these to land upstream and the delta to shrink to
 nothing.
+
+---
+
+## [3.12.1-loxyB4A] - 2026-12-18
+
+Fork patch release on top of upstream 3.12.0.
+
+### Added
+
+- **.NET Reactor: devirtualization of the register-based VM.** Newer builds can protect methods
+  with a register VM. It has 64-bit and object registers and three-address instructions, encrypts
+  branch targets, and calls external code through generated stub methods. de4dot now finds the VM's
+  registration call by evaluating the static constructor, decrypts and parses the VM program
+  resource, and lifts each virtualized method back to CIL. The lifted methods include try/catch/finally
+  regions, which are rebuilt from the VM's protected ranges and shuffled code layout.
+  - The resource keys come from the program's own header and are checked against its checksum, so
+    nothing build-specific is hard-coded.
+  - Stub calls are inlined, so lifted code calls the real targets directly. Stubs left unused are
+    removed.
+  - When every method is lifted, the registration call, the VM program resource and the VM runtime
+    types are removed. Runtime types that other protector code still uses are kept.
+  - If a method cannot be lifted, it is left untouched with a warning that names the method and the
+    reason. Examples are exception filters, by-ref arguments and managed-reference opcodes. The VM
+    runtime is then kept.
+  - Controlled by the existing `--dr4-devirtualize` option, which is on by default.
+
+### Fixed
+
+- **.NET Reactor: encrypted method bodies with a runtime-encoded header.** Some builds no longer store
+  the methods-data header as plain integers: the runtime reads it through a small reader class that
+  permutes and XOR-masks each field. When the plain header fails its sanity check, the header is now
+  decoded by running the runtime's own reader method in the dispatch evaluator. It is used only if
+  exactly one patch-count candidate and entry layout fits the data exactly. Both entry layouts are
+  tried, because the version heuristic can pick the wrong one for these builds.
+- **.NET Reactor: resource decrypters whose keystream step was folded away.** When a build's keystream
+  step overwrites its input with constants before mixing, cflow cleanup correctly reduces the step to
+  `sum + C`, and the V2/V3 resource decrypters could no longer find it ("Could not initialize
+  decrypter"). Both now fall back to the method's original IL. The step found there is used only if it
+  has no branches and emulates to a fully known value.
+- **.NET Reactor: crash in the resource-decrypter pattern search** when a candidate start index was not
+  found (`-1` was used as an index).
 
 ---
 
